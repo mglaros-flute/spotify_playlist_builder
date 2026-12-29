@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""
+Build a "Heavy Rotation Favorites" Spotify playlist from your Liked Songs,
+keeping only tracks by bands in your Heavy Rotation Queue tracker page.
+
+How it works:
+  1. Reads the band list, in tracker order, straight from the Heavy Rotation
+     Queue page (docs/index.html), so the tracker is the single source of truth.
+     To pin a band to exact Spotify artist(s), set it in artist_ids.json,
+     e.g. "Acrania": ["id1", "id2"].
+  2. Reads your Liked Songs through a local cache (.playlist_state.json):
+     the first run reads everything; later runs fetch only songs liked since
+     the last run. A full rescan happens automatically when the liked-song
+     total doesn't add up (you unliked something), once a week, or with --full.
+  3. Matches liked songs by Spotify artist ID, not by name. IDs are learned
+     from your likes the first time a band appears and saved to
+     artist_ids.json, so a different band with the same name never matches.
+  4. Collapses duplicate versions of the same song (remasters, deluxe/bonus
+     editions, single vs album version), keeping the original album track.
+  5. Orders by band (tracker order), album release date, disc and track number.
+  6. Skips the write if nothing changed (checked with the playlist's snapshot
+     ID, one request); otherwise fully rebuilds it, so unliked songs drop out,
+     then reads it back to verify.
+
+A no-change refresh costs about 3 API requests.
+
+Flags:
+  --dry-run   show what would be written; change nothing on Spotify
+  --verify    only compare the existing playlist with your likes
+  --full      force a full rescan of your Liked Songs
+  --name/--public  playlist title / visibility
+
+Environment (handled by run.sh): SPOTIPY_CLIENT_ID, SPOTIPY_CLIENT_SECRET,
+SPOTIPY_REDIRECT_URI=http://127.0.0.1:8888/callback.  Requires: pip install spotipy
+"""
+
+import argparse
+import json
+import re
+import sys
+import unicodedata
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+import spotipy
+from spotipy.oauth2 import SpotifyOAuth
+
+SCOPES = "user-library-read playlist-read-private playlist-modify-private playlist-modify-public"
+ID_FILE = Path("artist_ids.json")
+STATE_FILE = Path(".playlist_state.json")
+FULL_RESCAN_DAYS = 7
+
+# Trailing " - Remastered 2015", " (Deluxe Edition)", " [Bonus Track]" etc. mark the
+# same recording or a re-release; live, demo, acoustic and re-recorded versions are kept.
+SUFFIX = re.compile(r"\s*(?:-\s+([^-]+)|\(([^()]*)\)|\[([^\[\]]*)\])\s*$")
+DUP_WORDS = ("remaster", "deluxe", "bonus", "mono", "stereo", "single version",
+             "album version", "radio edit", "explicit", "clean version", "edit")
+ALBUM_TYPE_RANK = {"album": 0, "single": 1, "compilation": 2}
+
+
+# ---------- helpers ----------
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def norm(name: str) -> str:
+    """Lowercase, strip accents and punctuation so 'Mgła' == 'Mgla'."""
+    s = unicodedata.normalize("NFKD", name)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = s.replace("ł", "l").replace("Ł", "l").replace("ø", "o").replace("æ", "ae")
+    s = s.lower().replace("&", "and")
+    return "".join(c for c in s if c.isalnum())
+
+
+def base_title(title: str) -> str:
+    """Song title with edition/remaster tags removed, normalized for comparison."""
+    t = title
+    while True:
+        m = SUFFIX.search(t)
+        if not m:
+            break
+        tag = (m.group(1) or m.group(2) or m.group(3) or "").lower()
+        if not any(w in tag for w in DUP_WORDS):
+            break
+        t = t[:m.start()]
+    return norm(t)
+
+
+def load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def save_json(path: Path, data, sort=False):
+    if sort:
+        data = dict(sorted(data.items()))
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def load_bands_from_tracker(path: Path):
+    """Read band names, in order, from the tracker page: the 'finished before this
+    list' bands first, then every band entry in the phases."""
+    text = path.read_text(encoding="utf-8")
+    names = []
+    m = re.search(r"const DONE_BANDS=(\[.*?\]);", text)
+    if m:
+        names += json.loads(m.group(1))
+    for line in text.splitlines():
+        line = line.strip().rstrip(",")
+        if line.startswith('["') and line.endswith("]]"):
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(entry, list) and len(entry) == 4 and isinstance(entry[3], list):
+                names.append(entry[0])
+    bands, seen = [], set()
+    for name in names:
+        if norm(name) not in seen:
+            seen.add(norm(name))
+            bands.append((name, None))
+    return bands
+
+
+# ---------- liked songs (cached) ----------
+
+def usable(t):
+    return bool(t and t.get("uri") and t.get("id") and not t.get("is_local"))
+
+
+def slim(t):
+    """Keep only the fields this script uses, so the cache stays small."""
+    album = t.get("album") or {}
+    return {
+        "id": t["id"],
+        "uri": t["uri"],
+        "name": t["name"],
+        "artists": [{"id": a.get("id"), "name": a["name"]} for a in t["artists"]],
+        "album": {k: album.get(k) for k in ("name", "release_date", "album_type")},
+        "disc_number": t.get("disc_number", 1),
+        "track_number": t.get("track_number", 0),
+    }
+
+
+def full_scan(sp):
+    tracks, offset, total = [], 0, 0
+    while True:
+        page = sp.current_user_saved_tracks(limit=50, offset=offset)
+        total = page["total"]
+        tracks += [slim(i["track"]) for i in page["items"] if usable(i.get("track"))]
+        if not page["next"]:
+            break
+        offset += 50
+    return {"tracks": tracks, "total": total, "full_at": now_iso()}
+
+
+def fetch_liked(sp, cache, force_full):
+    """Return (liked cache dict, how it was fetched). Liked Songs come newest first,
+    so an incremental fetch stops at the first song already in the cache."""
+    tracks = cache.get("tracks") or []
+    full_at = cache.get("full_at")
+    stale = (not full_at or
+             (datetime.now(timezone.utc) - datetime.fromisoformat(full_at)).days >= FULL_RESCAN_DAYS)
+    if force_full or not tracks or stale:
+        return full_scan(sp), "full rescan"
+
+    known = {t["id"] for t in tracks}
+    new, raw_new, offset, total, hit_known = [], 0, 0, None, False
+    while not hit_known:
+        page = sp.current_user_saved_tracks(limit=50, offset=offset)
+        total = page["total"]
+        for item in page["items"]:
+            t = item.get("track")
+            if usable(t) and t["id"] in known:
+                hit_known = True
+                break
+            raw_new += 1
+            if usable(t):
+                new.append(slim(t))
+        if not page["next"]:
+            break
+        offset += 50
+
+    # If the total doesn't equal old total + new items, something was unliked
+    # (or re-liked out of order): fall back to a full rescan to stay exact.
+    if total != cache.get("total", -1) + raw_new:
+        return full_scan(sp), "full rescan (likes were removed)"
+    new_ids = {t["id"] for t in new}
+    merged = new + [t for t in tracks if t["id"] not in new_ids]
+    return {"tracks": merged, "total": total, "full_at": full_at}, f"incremental (+{len(new)} new)"
+
+
+# ---------- matching ----------
+
+def resolve_artist_ids(bands, tracks, save=True):
+    """Map each band to its Spotify artist ID(s): the ID(s) saved in artist_ids.json,
+    or (first time only) the artist with that name in your likes."""
+    saved = load_json(ID_FILE, {})
+    candidates = defaultdict(lambda: defaultdict(int))   # norm(name) -> {artist_id: liked count}
+    for t in tracks:
+        for a in t["artists"]:
+            if a.get("id"):
+                candidates[norm(a["name"])][a["id"]] += 1
+
+    ids, changed = {}, False
+    for name, pin in bands:
+        stored = saved.get(name)
+        aid = pin or ([stored] if isinstance(stored, str) else stored)
+        if not aid:
+            found = candidates.get(norm(name), {})
+            if not found:
+                continue                                     # no likes yet; learned on a later run
+            best = max(found, key=found.get)
+            aid = [best]
+            if len(found) > 1:
+                options = ", ".join(f"{i} ({n} liked)" for i, n in found.items())
+                print(f"Warning: several Spotify artists are named '{name}': {options}. Using {best}. "
+                      f"If they're the same band, set \"{name}\": [\"id1\", \"id2\"] in {ID_FILE}; "
+                      f"if not, set the right one there.")
+        value = aid[0] if len(aid) == 1 else aid
+        if saved.get(name) != value:
+            saved[name] = value
+            changed = True
+        ids[name] = aid
+    if changed and save:
+        save_json(ID_FILE, saved, sort=True)
+        print(f"Saved artist IDs to {ID_FILE}.")
+    return ids
+
+
+def select_tracks(bands, ids, tracks):
+    """Match liked tracks by artist ID, collapse duplicate versions, and sort."""
+    pos_by_id = {}
+    for pos, (name, _) in enumerate(bands):
+        for aid in ids.get(name, []):
+            pos_by_id.setdefault(aid, pos)
+
+    best, collapsed = {}, []       # (band position, base title) -> chosen row
+    for t in tracks:
+        positions = [pos_by_id[a["id"]] for a in t["artists"] if a.get("id") in pos_by_id]
+        if not positions:
+            continue
+        pos = min(positions)
+        album = t["album"]
+        row = {
+            "pos": pos,
+            "date": album.get("release_date") or "",
+            "album": album.get("name") or "",
+            "disc": t.get("disc_number", 1),
+            "track": t.get("track_number", 0),
+            "uri": t["uri"],
+            "artist": t["artists"][0]["name"],
+            "title": t["name"],
+            "rank": (ALBUM_TYPE_RANK.get(album.get("album_type"), 3), album.get("release_date") or ""),
+        }
+        key = (pos, base_title(t["name"]))
+        if key in best:
+            keep, drop = sorted([best[key], row], key=lambda r: r["rank"])
+            best[key] = keep
+            collapsed.append((drop, keep))
+        else:
+            best[key] = row
+    rows = sorted(best.values(), key=lambda r: (r["pos"], r["date"], r["album"], r["disc"], r["track"]))
+    return rows, collapsed
+
+
+# ---------- playlist ----------
+
+def find_playlist(sp, user_id, name):
+    offset = 0
+    while True:
+        page = sp.current_user_playlists(limit=50, offset=offset)
+        for pl in page["items"]:
+            if pl and pl["name"] == name and pl["owner"]["id"] == user_id:
+                return pl["id"]
+        if not page["next"]:
+            return None
+        offset += 50
+
+
+def snapshot_of(sp, pid):
+    """The playlist's current snapshot ID (changes whenever the playlist is edited),
+    or None if the playlist no longer exists."""
+    try:
+        return sp._get(f"playlists/{pid}", fields="snapshot_id")["snapshot_id"]
+    except spotipy.SpotifyException as e:
+        if e.http_status == 404:
+            return None
+        raise
+
+
+def playlist_uris(sp, pid):
+    """Read back every track URI in a playlist, in order (GET /playlists/{id}/items)."""
+    uris, offset = [], 0
+    while True:
+        page = sp._get(f"playlists/{pid}/items", limit=100, offset=offset)
+        for it in page["items"]:
+            track = it.get("item") or it.get("track") or {}
+            uris.append(track.get("uri"))
+        if not page.get("next"):
+            return uris
+        offset += 100
+
+
+def write_playlist(sp, pid, uris):
+    """Replace the playlist's contents; returns the new snapshot ID.
+    Spotify's February 2026 Web API change moved /playlists/{id}/tracks to /items.
+    PUT replaces everything with the first 100 (so unliked songs drop out),
+    then the rest are appended in batches of 100."""
+    resp = sp._put(f"playlists/{pid}/items", payload={"uris": uris[:100]})
+    for i in range(100, len(uris), 100):
+        resp = sp._post(f"playlists/{pid}/items", payload={"uris": uris[i:i + 100]})
+    return (resp or {}).get("snapshot_id")
+
+
+def verify(actual, expected, rows):
+    """Compare the playlist on Spotify against what the script intended to write."""
+    label = {r["uri"]: f"{r['artist']} - {r['title']}" for r in rows}
+    actual_set, expected_set = set(actual), set(expected)
+    missing = [u for u in expected if u not in actual_set]
+    extra = [u for u in actual if u not in expected_set]
+    print(f"Verify: expected {len(expected)} tracks, playlist has {len(actual)}.")
+    if actual == expected:
+        print("Verify: OK. Every track is present, with no extras, in the intended order.")
+        return True
+    if missing:
+        print(f"Verify: {len(missing)} missing (new likes not added yet?):")
+        for u in missing[:25]:
+            print(f"  - {label.get(u, u)}")
+    if extra:
+        print(f"Verify: {len(extra)} not expected (unliked, duplicate version, or other artist):")
+        for u in extra[:25]:
+            print(f"  + {u}")
+    if not missing and not extra:
+        print("Verify: same tracks, but the order differs.")
+    return False
+
+
+# ---------- main ----------
+
+def run():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tracker", default="docs/index.html",
+                    help="Heavy Rotation Queue page to read bands from (default: docs/index.html)")
+    ap.add_argument("--name", default="Heavy Rotation Favorites", help="playlist name")
+    ap.add_argument("--public", action="store_true", help="make a newly created playlist public")
+    ap.add_argument("--dry-run", action="store_true", help="show what would be written; change nothing")
+    ap.add_argument("--verify", action="store_true", help="only check the existing playlist; change nothing")
+    ap.add_argument("--full", action="store_true", help="force a full rescan of your Liked Songs")
+    args = ap.parse_args()
+    read_only = args.dry_run or args.verify
+
+    tracker = Path(args.tracker)
+    if not tracker.exists():
+        sys.exit(f"Tracker page not found at {tracker}. Put the Heavy Rotation Queue HTML there "
+                 f"or pass --tracker <path>.")
+    bands = load_bands_from_tracker(tracker)
+    if not bands:
+        sys.exit(f"No bands found in {tracker}.")
+    print(f"Bands: {len(bands)} from {tracker}.")
+    state = load_json(STATE_FILE, {})
+    # status_retries=0: don't let spotipy silently sleep through a long 429 Retry-After;
+    # main() reports it instead.
+    sp = spotipy.Spotify(auth_manager=SpotifyOAuth(scope=SCOPES, open_browser=True),
+                         retries=3, status_retries=0)
+    user_id = sp.current_user()["id"]
+
+    liked, how = fetch_liked(sp, state.get("liked") or {}, args.full)
+    state["liked"] = liked
+    save_json(STATE_FILE, state)          # caching likes is safe in every mode
+    tracks = liked["tracks"]
+
+    ids = resolve_artist_ids(bands, tracks, save=not read_only)
+    rows, collapsed = select_tracks(bands, ids, tracks)
+    uris = [r["uri"] for r in rows]
+    matched_bands = {r["pos"] for r in rows}
+
+    print(f"Liked Songs: {len(tracks)} ({how}); {len(rows)} are by {len(matched_bands)} "
+          f"of your {len(bands)} queue bands.")
+    if collapsed:
+        print(f"Collapsed {len(collapsed)} duplicate versions (kept the original album track).")
+    unmatched = [name for pos, (name, _) in enumerate(bands) if pos not in matched_bands]
+    if unmatched:
+        print(f"No liked songs yet from {len(unmatched)} bands:")
+        print("  " + ", ".join(unmatched))
+
+    if args.dry_run:
+        for drop, keep in collapsed:
+            print(f"  duplicate: '{drop['title']}' ({drop['album']}) -> keeping '{keep['title']}' ({keep['album']})")
+        for r in rows:
+            print(f"  {r['artist']} - {r['title']} ({r['album']}, {r['date'][:4]})")
+        return
+
+    # Locate the playlist: remembered ID first (1 request), search only if needed.
+    pl = state.get("playlist") or {}
+    pid = pl.get("id") if pl.get("name") == args.name else None
+    snapshot = snapshot_of(sp, pid) if pid else None
+    if snapshot is None:
+        pid = find_playlist(sp, user_id, args.name)
+        snapshot = snapshot_of(sp, pid) if pid else None
+
+    if args.verify:
+        if pid is None:
+            sys.exit(f"No playlist named '{args.name}' found to verify.")
+        sys.exit(0 if verify(playlist_uris(sp, pid), uris, rows) else 1)
+
+    if not uris:
+        sys.exit("No matching liked songs found. Check the tracker page and artist_ids.json.")
+
+    if pid is None:
+        pid = sp._post("me/playlists", payload={
+            "name": args.name,
+            "public": args.public,
+            "description": "Liked songs from my metal discography deep dive, in queue order.",
+        })["id"]
+        print(f"Created playlist '{args.name}'.")
+    elif snapshot == pl.get("snapshot_id") and uris == pl.get("uris"):
+        # Nobody edited the playlist since our last write, and the songs are the same.
+        print(f"Playlist '{args.name}' is already up to date ({len(uris)} tracks). Nothing to change.")
+        return
+    elif pl.get("snapshot_id") is None and playlist_uris(sp, pid) == uris:
+        # First run with the cache: confirm once by reading the playlist.
+        state["playlist"] = {"id": pid, "name": args.name, "snapshot_id": snapshot, "uris": uris}
+        save_json(STATE_FILE, state)
+        print(f"Playlist '{args.name}' is already up to date ({len(uris)} tracks). Nothing to change.")
+        return
+
+    new_snapshot = write_playlist(sp, pid, uris)
+    print(f"Playlist '{args.name}' now has {len(uris)} tracks.")
+    if verify(playlist_uris(sp, pid), uris, rows):
+        state["playlist"] = {"id": pid, "name": args.name,
+                             "snapshot_id": new_snapshot or snapshot_of(sp, pid), "uris": uris}
+        save_json(STATE_FILE, state)
+
+
+def main():
+    try:
+        run()
+    except spotipy.SpotifyException as e:
+        if e.http_status != 429:
+            raise
+        wait = (getattr(e, "headers", None) or {}).get("Retry-After")
+        when = (f" in about {int(wait) // 3600}h {int(wait) % 3600 // 60}m"
+                if wait and str(wait).isdigit() else " later")
+        sys.exit(f"Spotify rate limit reached for this app. Try again{when}. "
+                 "If it stopped mid-update, the next successful run rebuilds the playlist.")
+
+
+if __name__ == "__main__":
+    main()
