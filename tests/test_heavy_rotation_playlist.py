@@ -1,0 +1,135 @@
+"""Tests for heavy_rotation_playlist.py. They run the real script against an in-memory
+fake of Spotify (tests/fake_spotify.py), so they need no account and no network.
+
+Run them with:  python -m unittest discover -s tests
+"""
+
+import contextlib
+import io
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import heavy_rotation_playlist as h  # noqa: E402
+from fake_spotify import FakeSpotify, track  # noqa: E402
+
+# Same shape as docs/index.html: finished bands first, then one band per line.
+TRACKER = """<script>
+const DONE_BANDS=["Alpha","Beta"];
+const PHASES=[
+ {title:"Phase 1",groups:[{bands:[
+  ["Gamma","A note.","now",["First|2001","Second|2005"]],
+  ["Delta", "Another note.", "", ["Only|2010||o"]]
+ ]}]}
+];
+</script>
+"""
+PLAYLIST = "Heavy Rotation Favorites"
+
+
+def uri(tid):
+    return f"spotify:track:{tid}"
+
+
+class ScriptCase(unittest.TestCase):
+    """Runs the script in an empty folder with a tracker page and a fake Spotify."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(folder.name)
+        Path("tracker.html").write_text(TRACKER, encoding="utf-8")
+        self.sp = FakeSpotify()
+        patcher = mock.patch.object(h, "make_client", return_value=self.sp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_script(self, *flags):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            h.run(["--tracker", "tracker.html", *flags])
+        return out.getvalue()
+
+    def playlist(self):
+        """Songs in the one playlist the user can see, in order."""
+        (pl,) = self.sp.library().values()
+        return pl["uris"]
+
+
+class BuildPlaylist(ScriptCase):
+    def test_orders_by_tracker_band_then_album_date_then_track_number(self):
+        self.sp.like(
+            track("g3", "Late", "G", "Gamma", album="Second", date="2005-03-01", number=1),
+            track("x1", "Not in the tracker", "X", "Someone Else"),
+            track("g2", "Early B", "G", "Gamma", album="First", date="2001-06-01", number=2),
+            track("a1", "Opener", "A", "Alpha"),
+            track("g1", "Early A", "G", "Gamma", album="First", date="2001-06-01", number=1),
+        )
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("a1"), uri("g1"), uri("g2"), uri("g3")])
+
+    def test_long_playlist_arrives_complete_and_in_order(self):
+        # Spotify takes 100 songs per request, so 250 songs need three writes.
+        songs = [track(f"t{n:03d}", f"Song {n}", "A", "Alpha", number=n) for n in range(1, 251)]
+        self.sp.like(*songs)
+        self.run_script()
+        self.assertEqual(self.playlist(), [s["uri"] for s in songs])
+
+    def test_refresh_without_changes_writes_nothing_and_costs_three_requests(self):
+        self.sp.like(track("a1", "Opener", "A", "Alpha"))
+        self.run_script()
+        self.sp.calls.clear()
+        self.run_script()
+        self.assertEqual(self.sp.writes, [])
+        self.assertLessEqual(len(self.sp.calls), 3)
+
+    def test_new_like_and_unlike_reach_the_playlist(self):
+        self.sp.like(track("a1", "Opener", "A", "Alpha"), track("a2", "Closer", "A", "Alpha", number=2))
+        self.run_script()
+        self.sp.unlike("a1")
+        self.sp.like(track("b1", "Newcomer", "B", "Beta"))
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("a2"), uri("b1")])
+
+    def test_manual_edit_of_the_playlist_is_repaired(self):
+        self.sp.like(track("a1", "Opener", "A", "Alpha"), track("a2", "Closer", "A", "Alpha", number=2))
+        self.run_script()
+        (pid,) = self.sp.library()
+        self.sp.edit_playlist(pid, [uri("a2"), uri("zz")])
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("a1"), uri("a2")])
+
+    def test_dry_run_changes_nothing(self):
+        self.sp.like(track("a1", "Opener", "A", "Alpha"))
+        out = self.run_script("--dry-run")
+        self.assertIn("Alpha - Opener", out)
+        self.assertEqual(self.sp.writes, [])
+        self.assertFalse(h.ID_FILE.exists())
+
+
+class ArtistMatching(ScriptCase):
+    def test_saved_artist_id_wins_over_another_artist_with_the_same_name(self):
+        h.save_json(h.ID_FILE, {"Gamma": "G"})
+        self.sp.like(track("g1", "Ours", "G", "Gamma"),
+                     track("o1", "Theirs", "OTHER", "Gamma"))
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("g1")])
+
+    def test_band_split_across_two_spotify_profiles_matches_both(self):
+        h.save_json(h.ID_FILE, {"Gamma": ["G", "G-old"]})
+        self.sp.like(track("g1", "New profile", "G", "Gamma", number=1),
+                     track("g2", "Old profile", "G-old", "Gamma", number=2))
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("g1"), uri("g2")])
+
+
+if __name__ == "__main__":
+    unittest.main()

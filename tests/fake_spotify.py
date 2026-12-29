@@ -1,0 +1,115 @@
+"""An in-memory stand-in for the parts of the Spotify Web API the script uses.
+
+It follows Spotify's documented behaviour: Liked Songs come back newest first, at most
+50 per page, each with the time it was liked; a playlist write takes at most 100 songs;
+every playlist edit changes the playlist's snapshot ID; and deleting a playlist only
+removes it from the library, so it can still be reached by its ID.
+"""
+
+import itertools
+from datetime import datetime, timedelta, timezone
+
+import spotipy
+
+USER = "me"
+
+
+def track(tid, title, artist="A1", artist_name="Alpha", album="Album", date="2000-01-01",
+          album_type="album", number=1, ms=200_000):
+    """A track as the Liked Songs endpoint returns it (only the fields that matter here)."""
+    return {
+        "id": tid, "uri": f"spotify:track:{tid}", "name": title, "is_local": False,
+        "artists": [{"id": artist, "name": artist_name}],
+        "album": {"name": album, "release_date": date, "album_type": album_type},
+        "disc_number": 1, "track_number": number, "duration_ms": ms,
+    }
+
+
+class FakeSpotify:
+    def __init__(self):
+        self.liked = []        # saved items, newest first
+        self.playlists = {}    # id -> {"name", "uris", "snapshot_id", "in_library"}
+        self.calls = []        # (method, path) of every request, in order
+        self._tick = itertools.count(1)
+
+    # ----- what a person does in the Spotify app -----
+
+    def like(self, *tracks):
+        for t in tracks:
+            self.unlike(t["id"])
+            stamp = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=next(self._tick))
+            self.liked.insert(0, {"added_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"), "track": t})
+
+    def unlike(self, tid):
+        self.liked = [i for i in self.liked if i["track"]["id"] != tid]
+
+    def edit_playlist(self, pid, uris):
+        self.playlists[pid]["uris"] = list(uris)
+        self._touch(self.playlists[pid])
+
+    def delete_playlist(self, pid):
+        self.playlists[pid]["in_library"] = False
+
+    def library(self):
+        """Playlists the user can see in the app."""
+        return {pid: p for pid, p in self.playlists.items() if p["in_library"]}
+
+    @property
+    def writes(self):
+        return [c for c in self.calls if c[0] != "GET"]
+
+    # ----- the client methods the script calls -----
+
+    def current_user(self):
+        self.calls.append(("GET", "me"))
+        return {"id": USER}
+
+    def current_user_saved_tracks(self, limit=20, offset=0):
+        assert limit <= 50, "Spotify returns at most 50 saved tracks per request"
+        self.calls.append(("GET", "me/tracks"))
+        return self._page(self.liked, limit, offset)
+
+    def current_user_playlists(self, limit=50, offset=0):
+        self.calls.append(("GET", "me/playlists"))
+        mine = [{"id": pid, "name": p["name"], "owner": {"id": USER}} for pid, p in self.library().items()]
+        return self._page(mine, limit, offset)
+
+    def _get(self, path, limit=100, offset=0, **params):
+        self.calls.append(("GET", path))
+        pid, _, rest = path[len("playlists/"):].partition("/")
+        if pid not in self.playlists:
+            raise spotipy.SpotifyException(404, -1, "Not found")
+        pl = self.playlists[pid]
+        if rest == "items":
+            return self._page([{"item": {"uri": u}} for u in pl["uris"]], limit, offset)
+        return {"snapshot_id": pl["snapshot_id"]}
+
+    def _put(self, path, payload=None, **params):
+        self.calls.append(("PUT", path))
+        pl = self.playlists[path.split("/")[1]]
+        assert len(payload["uris"]) <= 100, "Spotify accepts at most 100 songs per request"
+        pl["uris"] = list(payload["uris"])
+        return self._touch(pl)
+
+    def _post(self, path, payload=None, **params):
+        self.calls.append(("POST", path))
+        if path == "me/playlists":
+            pid = f"playlist{len(self.playlists) + 1}"
+            self.playlists[pid] = {"name": payload["name"], "uris": [], "in_library": True}
+            self._touch(self.playlists[pid])
+            return {"id": pid}
+        pl = self.playlists[path.split("/")[1]]
+        assert len(payload["uris"]) <= 100, "Spotify accepts at most 100 songs per request"
+        pl["uris"] += payload["uris"]
+        return self._touch(pl)
+
+    # ----- helpers -----
+
+    def _touch(self, pl):
+        pl["snapshot_id"] = f"snapshot{next(self._tick)}"
+        return {"snapshot_id": pl["snapshot_id"]}
+
+    @staticmethod
+    def _page(rows, limit, offset):
+        return {"total": len(rows), "items": rows[offset:offset + limit],
+                "next": "more" if offset + limit < len(rows) else None}

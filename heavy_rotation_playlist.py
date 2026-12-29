@@ -122,7 +122,7 @@ def load_bands_from_tracker(path: Path):
     for name in names:
         if norm(name) not in seen:
             seen.add(norm(name))
-            bands.append((name, None))
+            bands.append(name)
     return bands
 
 
@@ -207,9 +207,9 @@ def resolve_artist_ids(bands, tracks, save=True):
                 candidates[norm(a["name"])][a["id"]] += 1
 
     ids, changed = {}, False
-    for name, pin in bands:
+    for name in bands:
         stored = saved.get(name)
-        aid = pin or ([stored] if isinstance(stored, str) else stored)
+        aid = [stored] if isinstance(stored, str) else stored
         if not aid:
             found = candidates.get(norm(name), {})
             if not found:
@@ -235,7 +235,7 @@ def resolve_artist_ids(bands, tracks, save=True):
 def select_tracks(bands, ids, tracks):
     """Match liked tracks by artist ID, collapse duplicate versions, and sort."""
     pos_by_id = {}
-    for pos, (name, _) in enumerate(bands):
+    for pos, name in enumerate(bands):
         for aid in ids.get(name, []):
             pos_by_id.setdefault(aid, pos)
 
@@ -342,7 +342,14 @@ def verify(actual, expected, rows):
 
 # ---------- main ----------
 
-def run():
+def make_client():
+    # status_retries=0: don't let spotipy silently sleep through a long 429 Retry-After;
+    # main() reports it instead.
+    return spotipy.Spotify(auth_manager=SpotifyOAuth(scope=SCOPES, open_browser=True),
+                           retries=3, status_retries=0)
+
+
+def run(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--tracker", default="docs/index.html",
                     help="Heavy Rotation Queue page to read bands from (default: docs/index.html)")
@@ -351,7 +358,7 @@ def run():
     ap.add_argument("--dry-run", action="store_true", help="show what would be written; change nothing")
     ap.add_argument("--verify", action="store_true", help="only check the existing playlist; change nothing")
     ap.add_argument("--full", action="store_true", help="force a full rescan of your Liked Songs")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     read_only = args.dry_run or args.verify
 
     tracker = Path(args.tracker)
@@ -363,10 +370,7 @@ def run():
         sys.exit(f"No bands found in {tracker}.")
     print(f"Bands: {len(bands)} from {tracker}.")
     state = load_json(STATE_FILE, {})
-    # status_retries=0: don't let spotipy silently sleep through a long 429 Retry-After;
-    # main() reports it instead.
-    sp = spotipy.Spotify(auth_manager=SpotifyOAuth(scope=SCOPES, open_browser=True),
-                         retries=3, status_retries=0)
+    sp = make_client()
     user_id = sp.current_user()["id"]
 
     liked, how = fetch_liked(sp, state.get("liked") or {}, args.full)
@@ -383,7 +387,7 @@ def run():
           f"of your {len(bands)} queue bands.")
     if collapsed:
         print(f"Collapsed {len(collapsed)} duplicate versions (kept the original album track).")
-    unmatched = [name for pos, (name, _) in enumerate(bands) if pos not in matched_bands]
+    unmatched = [name for pos, name in enumerate(bands) if pos not in matched_bands]
     if unmatched:
         print(f"No liked songs yet from {len(unmatched)} bands:")
         print("  " + ", ".join(unmatched))

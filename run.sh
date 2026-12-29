@@ -44,6 +44,10 @@ if [[ ! -d .venv ]]; then
 fi
 # shellcheck disable=SC1091
 source .venv/bin/activate
-python -c "import spotipy" 2>/dev/null || pip install --quiet spotipy
+# Install the pinned dependencies on first use, and again whenever requirements.txt changes.
+if [[ requirements.txt -nt .venv/.installed ]]; then
+  pip install --quiet -r requirements.txt
+  touch .venv/.installed
+fi
 
 exec python heavy_rotation_playlist.py "$@"
