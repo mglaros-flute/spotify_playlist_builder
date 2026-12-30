@@ -10,9 +10,16 @@ import json
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
+
+import requests
+import spotipy
+from spotipy.oauth2 import SpotifyOauthError
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -346,6 +353,134 @@ class LikedSongsCache(ScriptCase):
             self.run_script()
         self.assertIn("No matching liked songs", str(stop.exception))
         self.assertEqual(len(self.playlist()), 120)
+
+
+class Failures(ScriptCase):
+    """A failure part-way through leaves nothing the next run can't put right."""
+
+    def setUp(self):
+        super().setUp()
+        self.songs = [track(f"a{n:03d}", f"Song {n}", "A", "Alpha", number=n) for n in range(1, 151)]
+        self.sp.like(*self.songs)
+
+    def test_run_that_fails_between_writes_is_repaired_by_the_next_run(self):
+        self.run_script()
+        self.sp.like(track("new", "Brand New", "A", "Alpha", number=500))
+        self.sp.fail_next["POST"] = spotipy.SpotifyException(502, -1, "Bad gateway")
+        with self.assertRaises(spotipy.SpotifyException):
+            self.run_script()                            # first 100 written, the rest failed
+        self.assertEqual(len(self.playlist()), 100)
+        self.run_script()
+        self.assertEqual(len(self.playlist()), 151)
+        self.assertEqual(self.playlist()[-1], uri("new"))
+
+    def test_write_that_spotify_does_not_keep_is_reported_and_retried(self):
+        self.sp.refuses.add(uri("a007"))
+        with self.assertRaises(SystemExit) as stop:
+            self.run_script()
+        self.assertIn("doesn't match", str(stop.exception))
+        self.sp.refuses.clear()
+        self.sp.calls.clear()
+        self.run_script()                                # not recorded as done, so it writes again
+        self.assertEqual(len(self.playlist()), 150)
+        self.assertNotEqual(self.sp.writes, [])
+
+
+class ErrorMessages(unittest.TestCase):
+    """main() turns each kind of failure into one line and a non-zero exit."""
+
+    def message_for(self, error):
+        with mock.patch.object(h, "run", side_effect=error), self.assertRaises(SystemExit) as stop:
+            h.main()
+        self.assertNotIn("\n", str(stop.exception))
+        return str(stop.exception)
+
+    def test_rate_limit_says_how_long_to_wait(self):
+        error = spotipy.SpotifyException(429, -1, "limit", headers={"Retry-After": "40000"})
+        self.assertIn("in about 11h 6m", self.message_for(error))
+
+    def test_rate_limit_without_a_wait_time(self):
+        self.assertIn("Try again later", self.message_for(spotipy.SpotifyException(429, -1, "limit")))
+
+    def test_other_spotify_error_shows_the_status_and_reason(self):
+        message = self.message_for(spotipy.SpotifyException(403, -1, "https://api.spotify.com/v1/me:\n Forbidden"))
+        self.assertIn("403", message)
+        self.assertIn("Forbidden", message)
+
+    def test_sign_in_failure_points_to_reset(self):
+        self.assertIn("--reset", self.message_for(SpotifyOauthError("invalid_client")))
+
+    def test_network_failure_is_named(self):
+        self.assertIn("Couldn't reach Spotify", self.message_for(requests.ConnectionError("no route")))
+
+
+class Retries(unittest.TestCase):
+    """The real HTTP session, pointed at a local server that plays back status codes."""
+
+    def serve(self, *statuses):
+        """Start a server that answers with the given statuses in turn (the last repeats)."""
+        hits, queue = [], list(statuses)
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                hits.append(self.command)
+                status = queue.pop(0) if len(queue) > 1 else queue[0]
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                if status == 429:
+                    self.send_header("Retry-After", "40000")
+                body = b'{"id": "me"}'
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = answer
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        client = spotipy.Spotify(auth="token", requests_session=h.retry_session(backoff=0))
+        client.prefix = f"http://127.0.0.1:{server.server_port}/v1/"
+        return client, hits
+
+    def setUp(self):
+        logger = mock.patch("spotipy.client.logger")     # keep expected errors out of the test output
+        logger.start()
+        self.addCleanup(logger.stop)
+
+    def test_brief_server_error_is_retried(self):
+        client, hits = self.serve(502, 503, 200)
+        self.assertEqual(client.current_user(), {"id": "me"})
+        self.assertEqual(len(hits), 3)
+
+    def test_lasting_server_error_gives_up_after_three_retries(self):
+        client, hits = self.serve(502)
+        with self.assertRaises(spotipy.SpotifyException) as failure:
+            client.current_user()
+        self.assertEqual(failure.exception.http_status, 502)
+        self.assertEqual(len(hits), 4)
+
+    def test_rate_limit_is_raised_at_once_with_its_wait_time(self):
+        client, hits = self.serve(429)
+        started = time.monotonic()
+        with self.assertRaises(spotipy.SpotifyException) as failure:
+            client.current_user()
+        self.assertEqual(failure.exception.http_status, 429)
+        self.assertEqual(failure.exception.headers["Retry-After"], "40000")
+        self.assertEqual(len(hits), 1)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_failed_append_is_not_sent_twice(self):
+        # Repeating a POST that Spotify did act on would add the same songs again.
+        client, hits = self.serve(502)
+        with self.assertRaises(spotipy.SpotifyException):
+            client._post("playlists/p1/items", payload={"uris": ["spotify:track:a"]})
+        self.assertEqual(hits, ["POST"])
 
 
 class ArtistMatching(ScriptCase):

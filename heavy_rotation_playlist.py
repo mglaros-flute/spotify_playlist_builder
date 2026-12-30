@@ -45,8 +45,11 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+import requests
 import spotipy
-from spotipy.oauth2 import SpotifyOAuth
+from requests.adapters import HTTPAdapter
+from spotipy.oauth2 import SpotifyOAuth, SpotifyOauthError
+from urllib3.util.retry import Retry
 
 SCOPES = "user-library-read playlist-read-private playlist-modify-private playlist-modify-public"
 ID_FILE = Path("artist_ids.json")
@@ -408,11 +411,23 @@ def verify(actual, expected, rows):
 
 # ---------- main ----------
 
+def retry_session(backoff=1):
+    """HTTP session for the Spotify client. It retries a brief server error (500, 502,
+    503, 504) on requests that are safe to repeat, which excludes the POST that appends
+    songs. It never waits out a rate limit: a 429 is raised at once with its Retry-After
+    time, so main() can report it. spotipy's own retry settings can't do both, because
+    retrying server errors there also sleeps through a Retry-After of several hours."""
+    retry = Retry(total=3, backoff_factor=backoff, status_forcelist=(500, 502, 503, 504),
+                  respect_retry_after_header=False, raise_on_status=False)
+    session = requests.Session()
+    session.mount("https://", HTTPAdapter(max_retries=retry))
+    session.mount("http://", HTTPAdapter(max_retries=retry))
+    return session
+
+
 def make_client():
-    # status_retries=0: don't let spotipy silently sleep through a long 429 Retry-After;
-    # main() reports it instead.
     return spotipy.Spotify(auth_manager=SpotifyOAuth(scope=SCOPES, open_browser=True),
-                           retries=3, status_retries=0)
+                           requests_session=retry_session())
 
 
 def run(argv=None):
@@ -500,24 +515,33 @@ def run(argv=None):
         return
 
     new_snapshot = write_playlist(sp, pid, uris)
-    print(f"Playlist '{args.name}' now has {len(uris)} tracks.")
-    if verify(playlist_uris(sp, pid), uris, rows):
-        state["playlist"] = {"id": pid, "name": args.name,
-                             "snapshot_id": new_snapshot or snapshot_of(sp, pid), "uris": uris}
-        save_json(STATE_FILE, state)
+    print(f"Wrote {len(uris)} tracks to playlist '{args.name}'.")
+    if not verify(playlist_uris(sp, pid), uris, rows):
+        sys.exit("The playlist on Spotify doesn't match what was just written (see above). "
+                 "Run again to rebuild it.")
+    state["playlist"] = {"id": pid, "name": args.name,
+                         "snapshot_id": new_snapshot or snapshot_of(sp, pid), "uris": uris}
+    save_json(STATE_FILE, state)
 
 
 def main():
+    """Run, and turn a Spotify or network failure into one plain line and exit code 1."""
+    rebuilds = "If it stopped mid-update, the next successful run rebuilds the playlist."
     try:
         run()
     except spotipy.SpotifyException as e:
-        if e.http_status != 429:
-            raise
-        wait = (getattr(e, "headers", None) or {}).get("Retry-After")
-        when = (f" in about {int(wait) // 3600}h {int(wait) % 3600 // 60}m"
-                if wait and str(wait).isdigit() else " later")
-        sys.exit(f"Spotify rate limit reached for this app. Try again{when}. "
-                 "If it stopped mid-update, the next successful run rebuilds the playlist.")
+        if e.http_status == 429:
+            wait = (getattr(e, "headers", None) or {}).get("Retry-After")
+            when = (f" in about {int(wait) // 3600}h {int(wait) % 3600 // 60}m"
+                    if wait and str(wait).isdigit() else " later")
+            sys.exit(f"Spotify rate limit reached for this app. Try again{when}. {rebuilds}")
+        sys.exit(f"Spotify returned an error ({e.http_status}): {' '.join(str(e.msg).split())}. {rebuilds}")
+    except SpotifyOauthError as e:
+        sys.exit(f"Spotify sign-in failed ({e}). Run ./run.sh --reset to enter your app's "
+                 "Client ID and Secret again.")
+    except requests.RequestException as e:
+        sys.exit(f"Couldn't reach Spotify ({type(e).__name__}). Check your connection and run again. "
+                 f"{rebuilds}")
 
 
 if __name__ == "__main__":

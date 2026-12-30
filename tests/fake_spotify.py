@@ -30,6 +30,8 @@ class FakeSpotify:
         self.liked = []        # saved items, newest first
         self.playlists = {}    # id -> {"name", "uris", "snapshot_id", "in_library"}
         self.calls = []        # (method, path) of every request, in order
+        self.fail_next = {}    # method -> error to raise on the next request of that kind
+        self.refuses = set()   # song URIs Spotify silently leaves out of a playlist
         self._tick = itertools.count(1)
 
     # ----- what a person does in the Spotify app -----
@@ -89,25 +91,31 @@ class FakeSpotify:
         return {"snapshot_id": pl["snapshot_id"]}
 
     def _put(self, path, payload=None, **params):
-        self.calls.append(("PUT", path))
+        self._request("PUT", path)
         pl = self.playlists[path.split("/")[1]]
         assert len(payload["uris"]) <= 100, "Spotify accepts at most 100 songs per request"
-        pl["uris"] = list(payload["uris"])
+        pl["uris"] = [u for u in payload["uris"] if u not in self.refuses]
         return self._touch(pl)
 
     def _post(self, path, payload=None, **params):
-        self.calls.append(("POST", path))
+        self._request("POST", path)
         if path == "me/playlists":
             pid = f"playlist{len(self.playlists) + 1}"
-            self.playlists[pid] = {"name": payload["name"], "uris": [], "in_library": True}
+            self.playlists[pid] = {"name": payload["name"], "public": payload["public"],
+                                   "uris": [], "in_library": True}
             self._touch(self.playlists[pid])
             return {"id": pid}
         pl = self.playlists[path.split("/")[1]]
         assert len(payload["uris"]) <= 100, "Spotify accepts at most 100 songs per request"
-        pl["uris"] += payload["uris"]
+        pl["uris"] += [u for u in payload["uris"] if u not in self.refuses]
         return self._touch(pl)
 
     # ----- helpers -----
+
+    def _request(self, method, path):
+        self.calls.append((method, path))
+        if method in self.fail_next:
+            raise self.fail_next.pop(method)
 
     def _touch(self, pl):
         pl["snapshot_id"] = f"snapshot{next(self._tick)}"
