@@ -1,1 +1,17 @@
+# Exact versions of every package the script installs, so that run.sh and CI build the
+# same environment on every machine. The script imports spotipy, requests and urllib3;
+# the rest are what those three need. These are the newest versions that still install
+# on Python 3.9, the oldest Python the README promises, and they install unchanged on
+# newer Pythons.
+#
+# To update: install the new versions into a fresh Python 3.9 virtual environment, run
+# the tests (python -m unittest discover -s tests), and copy the output of "pip freeze"
+# here, keeping the marker on async-timeout.
 spotipy==2.26.1
+requests==2.32.5
+urllib3==2.6.3
+redis==7.0.1
+async-timeout==5.0.1 ; python_full_version < "3.11.3"
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.20
