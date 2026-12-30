@@ -164,6 +164,95 @@ class Duplicates(ScriptCase):
         self.assertEqual(self.playlist(), [uri("original")])
 
 
+class TrackerPage(ScriptCase):
+    """The tracker page is the band list. A part of it that can't be read must stop the
+    run, because skipping it would silently drop that band's songs from the playlist."""
+
+    def use_tracker(self, text):
+        Path("tracker.html").write_text(text, encoding="utf-8")
+
+    def assert_stops(self, expected_message):
+        """The run ends with this message and without touching Spotify's data."""
+        with self.assertRaises(SystemExit) as stop:
+            self.run_script()
+        self.assertIn(expected_message, str(stop.exception))
+        self.assertEqual(self.sp.writes, [])
+
+    def test_shipped_tracker_page_is_readable(self):
+        bands = h.load_bands_from_tracker(ROOT / "docs" / "index.html")
+        self.assertGreater(len(bands), 0)
+        self.assertEqual(len(bands), len({h.norm(b) for b in bands}))
+
+    def test_bands_come_in_page_order_finished_bands_first(self):
+        self.assertEqual(h.load_bands_from_tracker(Path("tracker.html")), ["Alpha", "Beta", "Gamma", "Delta"])
+
+    def test_band_listed_twice_counts_once_at_its_first_position(self):
+        self.use_tracker(TRACKER.replace('["Delta",', '["ALPHA",'))
+        self.assertEqual(h.load_bands_from_tracker(Path("tracker.html")), ["Alpha", "Beta", "Gamma"])
+
+    def test_finished_bands_list_may_span_several_lines(self):
+        self.use_tracker(TRACKER.replace('["Alpha","Beta"]', '[\n  "Alpha",\n  "Beta"\n]'))
+        self.assertEqual(h.load_bands_from_tracker(Path("tracker.html"))[:2], ["Alpha", "Beta"])
+
+    def test_page_without_a_finished_bands_list_is_fine(self):
+        self.use_tracker(TRACKER.replace('const DONE_BANDS=["Alpha","Beta"];', ""))
+        self.assertEqual(h.load_bands_from_tracker(Path("tracker.html")), ["Gamma", "Delta"])
+
+    def test_band_entry_that_is_not_valid_json_stops_the_run(self):
+        self.use_tracker(TRACKER.replace('["Gamma","A note."', "[\"Gamma\",'A note.'"))
+        self.assert_stops("line 5")
+
+    def test_band_entry_split_over_two_lines_stops_the_run(self):
+        self.use_tracker(TRACKER.replace('"now",[', '"now",\n   ['))
+        self.assert_stops("line 5")
+
+    def test_band_entry_sharing_its_line_with_other_code_stops_the_run(self):
+        self.use_tracker(TRACKER.replace('["Only|2010||o"]]\n ]}]}', '["Only|2010||o"]]]}]}'))
+        self.assert_stops("line 6")
+
+    def test_finished_bands_list_that_cannot_be_read_stops_the_run(self):
+        self.use_tracker(TRACKER.replace('["Alpha","Beta"]', "['Alpha','Beta']"))
+        self.assert_stops("DONE_BANDS")
+
+    def test_page_with_no_bands_stops_the_run(self):
+        self.use_tracker("<html><body>Nothing here yet.</body></html>")
+        self.assert_stops("No bands found")
+
+    def test_missing_page_stops_the_run(self):
+        Path("tracker.html").unlink()
+        self.assert_stops("Tracker page not found")
+
+
+class SavedArtistIds(ScriptCase):
+    """artist_ids.json is edited by hand, so a mistake in it must never be papered over."""
+
+    def test_typo_in_the_file_stops_the_run_and_leaves_the_file_alone(self):
+        broken = '{\n  "Gamma": "PINNED-BY-HAND",\n}\n'          # trailing comma
+        h.ID_FILE.write_text(broken, encoding="utf-8")
+        self.sp.like(track("g1", "Song", "SOME-OTHER-GAMMA", "Gamma"))
+        with self.assertRaises(SystemExit) as stop:
+            self.run_script()
+        self.assertIn("artist_ids.json", str(stop.exception))
+        self.assertEqual(h.ID_FILE.read_text(encoding="utf-8"), broken)
+        self.assertEqual(self.sp.writes, [])
+
+    def test_value_that_is_not_an_id_stops_the_run(self):
+        h.ID_FILE.write_text('{"Gamma": 12345}', encoding="utf-8")
+        self.sp.like(track("g1", "Song", "G", "Gamma"))
+        with self.assertRaises(SystemExit) as stop:
+            self.run_script()
+        self.assertIn("Gamma", str(stop.exception))
+        self.assertEqual(self.sp.writes, [])
+
+    def test_unreadable_cache_file_is_rebuilt_not_fatal(self):
+        self.sp.like(track("a1", "Opener", "A", "Alpha"))
+        self.run_script()
+        h.STATE_FILE.write_text('{"liked": {"tracks": [', encoding="utf-8")    # cut off mid-write
+        self.sp.like(track("a2", "Closer", "A", "Alpha", number=2))
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("a1"), uri("a2")])
+
+
 class ArtistMatching(ScriptCase):
     def test_saved_artist_id_wins_over_another_artist_with_the_same_name(self):
         h.save_json(h.ID_FILE, {"Gamma": "G"})

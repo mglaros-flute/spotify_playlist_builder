@@ -95,36 +95,61 @@ def base_title(title: str) -> str:
     return norm(t)
 
 
-def load_json(path: Path, default):
+def load_json(path: Path, default, strict=False):
+    """Read a JSON file; a missing file gives the default. So does a file that can't be
+    parsed, unless strict: a file edited by hand must stop the run, not be replaced."""
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError:
+        return default
+    except ValueError as e:
+        if strict:
+            sys.exit(f"{path} is not valid JSON ({e}). Fix the file, or delete it to start over. "
+                     f"Nothing was changed.")
         return default
 
 
 def save_json(path: Path, data, sort=False):
+    """Write through a temporary file, so an interrupted run never leaves half a file."""
     if sort:
         data = dict(sorted(data.items()))
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
 
 
 def load_bands_from_tracker(path: Path):
     """Read band names, in order, from the tracker page: the 'finished before this
-    list' bands first, then every band entry in the phases."""
+    list' bands first, then every band entry in the phases. A part that can't be read
+    stops the run, because skipping it would drop those bands from the playlist."""
+    def fail(what):
+        sys.exit(f"{path}: can't read {what}. Finished bands must look like "
+                 f'const DONE_BANDS=["Name", "Name"]; and each other band must sit alone on '
+                 f'one line as ["Name", "note", "tag", ["Album|year"]]. Nothing was changed.')
+
     text = path.read_text(encoding="utf-8")
     names = []
-    m = re.search(r"const DONE_BANDS=(\[.*?\]);", text)
-    if m:
-        names += json.loads(m.group(1))
-    for line in text.splitlines():
+    done = re.search(r"const DONE_BANDS\s*=\s*(\[.*?\])\s*;", text, re.S)
+    if done:
+        try:
+            names += json.loads(done.group(1))
+        except ValueError:
+            fail("the DONE_BANDS list")
+    elif "DONE_BANDS" in text:
+        fail("the DONE_BANDS list")
+    for number, line in enumerate(text.splitlines(), 1):
         line = line.strip().rstrip(",")
-        if line.startswith('["') and line.endswith("]]"):
-            try:
-                entry = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(entry, list) and len(entry) == 4 and isinstance(entry[3], list):
-                names.append(entry[0])
+        if not line.startswith('["'):
+            continue
+        try:
+            name, _note, _tag, albums = json.loads(line)
+        except ValueError:                       # not JSON, or not exactly four items
+            fail(f"the band entry on line {number}")
+        if not isinstance(albums, list):
+            fail(f"the band entry on line {number}")
+        names.append(name)
+    if not all(isinstance(name, str) for name in names):
+        fail("a band name")
     bands, seen = [], set()
     for name in names:
         if norm(name) not in seen:
@@ -207,7 +232,9 @@ def fetch_liked(sp, cache, force_full):
 def resolve_artist_ids(bands, tracks, save=True):
     """Map each band to its Spotify artist ID(s): the ID(s) saved in artist_ids.json,
     or (first time only) the artist with that name in your likes."""
-    saved = load_json(ID_FILE, {})
+    saved = load_json(ID_FILE, {}, strict=True)
+    if not isinstance(saved, dict):
+        sys.exit(f"{ID_FILE} must map band names to Spotify artist IDs. Nothing was changed.")
     candidates = defaultdict(lambda: defaultdict(int))   # norm(name) -> {artist_id: liked count}
     for t in tracks:
         for a in t["artists"]:
@@ -218,6 +245,9 @@ def resolve_artist_ids(bands, tracks, save=True):
     for name in bands:
         stored = saved.get(name)
         aid = [stored] if isinstance(stored, str) else stored
+        if aid and not (isinstance(aid, list) and all(isinstance(i, str) for i in aid)):
+            sys.exit(f'{ID_FILE}: "{name}" must be one Spotify artist ID or a list of them. '
+                     f"Nothing was changed.")
         if not aid:
             found = candidates.get(norm(name), {})
             if not found:
