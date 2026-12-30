@@ -15,13 +15,13 @@ USER = "me"
 
 
 def track(tid, title, artist="A1", artist_name="Alpha", album="Album", date="2000-01-01",
-          album_type="album", number=1, ms=200_000):
+          album_type="album", disc=1, number=1, ms=200_000):
     """A track as the Liked Songs endpoint returns it (only the fields that matter here)."""
     return {
         "id": tid, "uri": f"spotify:track:{tid}", "name": title, "is_local": False,
         "artists": [{"id": artist, "name": artist_name}],
         "album": {"name": album, "release_date": date, "album_type": album_type},
-        "disc_number": 1, "track_number": number, "duration_ms": ms,
+        "disc_number": disc, "track_number": number, "duration_ms": ms,
     }
 
 

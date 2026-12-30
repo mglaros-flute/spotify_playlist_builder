@@ -11,7 +11,6 @@ import os
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -73,16 +72,18 @@ class ScriptCase(unittest.TestCase):
 
 
 class BuildPlaylist(ScriptCase):
-    def test_orders_by_tracker_band_then_album_date_then_track_number(self):
+    def test_orders_by_tracker_band_then_album_date_then_disc_and_track_number(self):
+        # Album names run against their dates, so sorting by name would get this wrong.
         self.sp.like(
-            track("g3", "Late", "G", "Gamma", album="Second", date="2005-03-01", number=1),
+            track("g4", "Late", "G", "Gamma", album="Aftermath", date="2005-03-01", number=1),
             track("x1", "Not in the tracker", "X", "Someone Else"),
-            track("g2", "Early B", "G", "Gamma", album="First", date="2001-06-01", number=2),
-            track("a1", "Opener", "A", "Alpha"),
-            track("g1", "Early A", "G", "Gamma", album="First", date="2001-06-01", number=1),
+            track("g3", "Disc two", "G", "Gamma", album="Zenith", date="2001-06-01", disc=2, number=1),
+            track("g2", "Early B", "G", "Gamma", album="Zenith", date="2001-06-01", number=2),
+            track("a1", "Opener", "A", "Alpha", date="2010-01-01"),
+            track("g1", "Early A", "G", "Gamma", album="Zenith", date="2001-06-01", number=1),
         )
         self.run_script()
-        self.assertEqual(self.playlist(), [uri("a1"), uri("g1"), uri("g2"), uri("g3")])
+        self.assertEqual(self.playlist(), [uri("a1"), uri("g1"), uri("g2"), uri("g3"), uri("g4")])
 
     def test_long_playlist_arrives_complete_and_in_order(self):
         # Spotify takes 100 songs per request, so 250 songs need three writes.
@@ -149,8 +150,10 @@ class Duplicates(ScriptCase):
         self.assertEqual(len(self.playlist()), len(titles))
 
     def test_ordinary_words_are_not_read_as_edition_tags(self):
-        # "edit" inside Meditation, "stereo" inside Stereotype, "mono" inside Monolith.
-        titles = ["Ritual", "Ritual (Meditation)", "Signal", "Signal (Stereotype)", "Black Sun", "Black Sun - Monolith"]
+        # "edit" inside Meditation and Credit, "stereo" inside Stereotype, "mono" inside
+        # Monolith and Kimono.
+        titles = ["Ritual", "Ritual (Meditation)", "Signal", "Signal (Stereotype)", "Black Sun", "Black Sun - Monolith",
+                  "Debt", "Debt - No Credit", "Paper", "Paper (Kimono)"]
         self.like_alpha(*[(f"t{n}", title, {}) for n, title in enumerate(titles)])
         self.run_script()
         self.assertEqual(len(self.playlist()), len(titles))
@@ -339,7 +342,11 @@ class LikedSongsCache(ScriptCase):
         self.assertIn("full rescan", self.run_script())
 
     def test_cache_written_by_an_older_version_is_rescanned(self):
-        self.edit_cache(version=None, newest=None)
+        self.edit_cache(version=None)
+        self.assertIn("full rescan", self.run_script())
+
+    def test_cache_without_a_newest_like_time_is_rescanned(self):
+        self.edit_cache(newest="")
         self.assertIn("full rescan", self.run_script())
 
     def test_full_flag_forces_a_rescan(self):
@@ -414,28 +421,30 @@ class ErrorMessages(unittest.TestCase):
         self.assertIn("Couldn't reach Spotify", self.message_for(requests.ConnectionError("no route")))
 
 
-class Retries(unittest.TestCase):
-    """The real HTTP session, pointed at a local server that plays back status codes."""
+class LocalServerCase(unittest.TestCase):
+    """Points the real spotipy client, with the script's HTTP session, at a local server."""
 
-    def serve(self, *statuses):
-        """Start a server that answers with the given statuses in turn (the last repeats)."""
-        hits, queue = [], list(statuses)
+    def serve(self, respond):
+        """Start a server that answers each request with respond(request) -> (status, json),
+        where request is {"method", "path", "body"}. Returns (client, requests seen)."""
+        seen = []
 
         class Handler(BaseHTTPRequestHandler):
             def answer(self):
-                self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                hits.append(self.command)
-                status = queue.pop(0) if len(queue) > 1 else queue[0]
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                request = {"method": self.command, "path": self.path, "body": json.loads(raw) if raw else None}
+                seen.append(request)
+                status, reply = respond(request)
+                body = json.dumps(reply).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
-                if status == 429:
-                    self.send_header("Retry-After", "40000")
-                body = b'{"id": "me"}'
                 self.send_header("Content-Length", str(len(body)))
+                if status == 429:
+                    self.send_header("Retry-After", "2")     # short, so a regression fails fast
                 self.end_headers()
                 self.wfile.write(body)
 
-            do_GET = do_POST = answer
+            do_GET = do_POST = do_PUT = answer
 
             def log_message(self, *args):
                 pass
@@ -446,41 +455,113 @@ class Retries(unittest.TestCase):
         self.addCleanup(server.shutdown)
         client = spotipy.Spotify(auth="token", requests_session=h.retry_session(backoff=0))
         client.prefix = f"http://127.0.0.1:{server.server_port}/v1/"
-        return client, hits
+        return client, seen
 
     def setUp(self):
         logger = mock.patch("spotipy.client.logger")     # keep expected errors out of the test output
         logger.start()
         self.addCleanup(logger.stop)
 
+
+class Retries(LocalServerCase):
+    def serve_statuses(self, *statuses):
+        """Answer with the given statuses in turn; the last one repeats."""
+        queue = list(statuses)
+        return self.serve(lambda request: (queue.pop(0) if len(queue) > 1 else queue[0], {"id": "me"}))
+
     def test_brief_server_error_is_retried(self):
-        client, hits = self.serve(502, 503, 200)
+        client, seen = self.serve_statuses(502, 503, 200)
         self.assertEqual(client.current_user(), {"id": "me"})
-        self.assertEqual(len(hits), 3)
+        self.assertEqual(len(seen), 3)
 
     def test_lasting_server_error_gives_up_after_three_retries(self):
-        client, hits = self.serve(502)
+        client, seen = self.serve_statuses(502)
         with self.assertRaises(spotipy.SpotifyException) as failure:
             client.current_user()
         self.assertEqual(failure.exception.http_status, 502)
-        self.assertEqual(len(hits), 4)
+        self.assertEqual(len(seen), 4)
 
     def test_rate_limit_is_raised_at_once_with_its_wait_time(self):
-        client, hits = self.serve(429)
-        started = time.monotonic()
+        client, seen = self.serve_statuses(429)
         with self.assertRaises(spotipy.SpotifyException) as failure:
             client.current_user()
         self.assertEqual(failure.exception.http_status, 429)
-        self.assertEqual(failure.exception.headers["Retry-After"], "40000")
-        self.assertEqual(len(hits), 1)
-        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(failure.exception.headers["Retry-After"], "2")
+        self.assertEqual(len(seen), 1)                   # no second try, so no waiting it out
 
     def test_failed_append_is_not_sent_twice(self):
         # Repeating a POST that Spotify did act on would add the same songs again.
-        client, hits = self.serve(502)
+        client, seen = self.serve_statuses(502)
         with self.assertRaises(spotipy.SpotifyException):
             client._post("playlists/p1/items", payload={"uris": ["spotify:track:a"]})
-        self.assertEqual(hits, ["POST"])
+        self.assertEqual([r["method"] for r in seen], ["POST"])
+
+
+class WireFormat(LocalServerCase):
+    """The requests the script sends, checked against the endpoints Spotify documents
+    since February 2026. The script builds them with spotipy's internal helpers, so
+    this is what catches a spotipy upgrade that changes those helpers."""
+
+    def test_playlist_write_replaces_then_appends_in_hundreds(self):
+        client, seen = self.serve(lambda request: (200, {"snapshot_id": f"s{len(request['body']['uris'])}"}))
+        uris = [uri(f"t{n}") for n in range(250)]
+        snapshot = h.write_playlist(client, "p1", uris)
+        self.assertEqual(seen, [
+            {"method": "PUT", "path": "/v1/playlists/p1/items", "body": {"uris": uris[:100]}},
+            {"method": "POST", "path": "/v1/playlists/p1/items", "body": {"uris": uris[100:200]}},
+            {"method": "POST", "path": "/v1/playlists/p1/items", "body": {"uris": uris[200:]}},
+        ])
+        self.assertEqual(snapshot, "s50")                # the snapshot of the last write
+
+    def test_playlist_is_read_back_page_by_page_in_either_item_format(self):
+        pages = {"0": [{"item": {"uri": uri("a")}}, {"track": {"uri": uri("b")}}], "100": [{"item": {"uri": uri("c")}}]}
+
+        def respond(request):
+            offset = request["path"].split("offset=")[1].split("&")[0]
+            return 200, {"items": pages[offset], "next": "more" if offset == "0" else None}
+
+        client, seen = self.serve(respond)
+        self.assertEqual(h.playlist_uris(client, "p1"), [uri("a"), uri("b"), uri("c")])
+        self.assertEqual([r["method"] for r in seen], ["GET", "GET"])
+        self.assertTrue(all(r["path"].startswith("/v1/playlists/p1/items?") and "limit=100" in r["path"] for r in seen))
+
+    def test_snapshot_lookup_asks_for_one_field_and_treats_404_as_gone(self):
+        client, seen = self.serve(lambda request: (200, {"snapshot_id": "s1"}))
+        self.assertEqual(h.snapshot_of(client, "p1"), "s1")
+        self.assertEqual(seen[0]["path"], "/v1/playlists/p1?fields=snapshot_id")
+        client, _ = self.serve(lambda request: (404, {"error": {"status": 404, "message": "Not found"}}))
+        self.assertIsNone(h.snapshot_of(client, "gone"))
+
+    def test_new_playlist_is_created_under_the_current_user(self):
+        client, seen = self.serve(lambda request: (200, {"id": "me"} if request["method"] == "GET" else
+                                                   {"id": "new", "snapshot_id": "s1"}))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(folder.name)
+        Path("tracker.html").write_text(TRACKER, encoding="utf-8")
+        state = {"liked": {"version": h.CACHE_VERSION, "full_at": h.now_iso(), "newest": "2026-01-01T00:00:01Z",
+                           "total": 1, "tracks": [h.slim(track("a1", "Opener", "A", "Alpha"))]}}
+        h.save_json(h.STATE_FILE, state)
+
+        def respond(request):
+            if request["method"] == "GET" and request["path"].startswith("/v1/me/tracks"):
+                return 200, {"total": 1, "items": [{"added_at": "2026-01-01T00:00:01Z", "track": None}], "next": None}
+            if request["method"] == "GET" and request["path"].startswith("/v1/me/playlists"):
+                return 200, {"items": [], "next": None}
+            if request["method"] == "GET" and request["path"].startswith("/v1/playlists/new/items"):
+                return 200, {"items": [{"item": {"uri": uri("a1")}}], "next": None}
+            if request["method"] == "GET":
+                return 200, {"id": "me", "snapshot_id": "s1"}
+            return 200, {"id": "new", "snapshot_id": "s1"}
+
+        client, seen = self.serve(respond)
+        with mock.patch.object(h, "make_client", return_value=client), contextlib.redirect_stdout(io.StringIO()):
+            h.run(["--tracker", "tracker.html"])
+        created = next(r for r in seen if r["method"] == "POST" and r["path"] == "/v1/me/playlists")
+        self.assertEqual(created["body"]["name"], PLAYLIST)
+        self.assertIs(created["body"]["public"], False)
+        self.assertIn({"method": "PUT", "path": "/v1/playlists/new/items", "body": {"uris": [uri("a1")]}}, seen)
 
 
 class ArtistMatching(ScriptCase):
@@ -511,8 +592,8 @@ class ArtistMatching(ScriptCase):
         self.assertEqual(self.saved_ids(), {"Gamma": "G"})
 
     def test_name_match_ignores_case_accents_and_punctuation(self):
-        Path("tracker.html").write_text(TRACKER.replace('"Delta"', '"Mgła & Sons"'), encoding="utf-8")
-        self.sp.like(track("m1", "Song", "M", "MGLA and sons!"))
+        Path("tracker.html").write_text(TRACKER.replace('"Delta"', '"Mötley Mgła & Sons"'), encoding="utf-8")
+        self.sp.like(track("m1", "Song", "M", "MOTLEY MGLA and sons!"))
         self.run_script()
         self.assertEqual(self.playlist(), [uri("m1")])
 
