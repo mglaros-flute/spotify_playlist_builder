@@ -1,29 +1,32 @@
 #!/usr/bin/env python3
 """
-Build a "Heavy Rotation Favorites" Spotify playlist from your Liked Songs,
-keeping only tracks by bands in your Heavy Rotation Queue tracker page.
+Build a Spotify playlist from your Liked Songs, keeping only tracks by the artists
+listed in docs/artists.txt.
 
 How it works:
-  1. Reads the band list, in tracker order, straight from the Heavy Rotation
-     Queue page (docs/index.html), so the tracker is the single source of truth.
-     A band entry that can't be read stops the run instead of being skipped.
-     To pin a band to exact Spotify artist(s), set it in artist_ids.json,
-     e.g. "Acrania": ["id1", "id2"].
+  1. Reads the playlist's name and the artists, in order, from docs/artists.txt:
+     a line such as "Playlist: My Favorites", then one artist per line. A line that
+     starts with # is a heading and is skipped. A list that can't be used stops the
+     run instead of being guessed at.
+     To pin an artist to exact Spotify artist(s), set it in artist_ids.json,
+     e.g. "Some Artist": ["id1", "id2"].
   2. Reads your Liked Songs through a local cache (.playlist_state.json):
      the first run reads everything; later runs fetch only songs liked since
      the last run. A full rescan happens automatically when the liked-song
      total doesn't add up (you unliked something), once a week, or with --full.
   3. Matches liked songs by Spotify artist ID, not by name. IDs are learned
-     from your likes the first time a band appears and saved to
-     artist_ids.json, so a different band with the same name never matches.
+     from your likes the first time an artist appears and saved to
+     artist_ids.json, so a different artist with the same name never matches.
   4. Collapses duplicate versions of the same song (remasters, deluxe/bonus
      editions, single vs album version), keeping the original album track.
      Live, demo, acoustic and re-recorded versions stay, and so do two
      different songs that share a title.
-  5. Orders by band (tracker order), album release date, disc and track number.
+  5. Orders by artist (list order), album release date, disc and track number.
   6. Skips the write if nothing changed (checked with the playlist's snapshot
      ID, one request); otherwise fully rebuilds it, so unliked songs drop out,
      then reads it back to verify.
+  7. Follows the playlist name in docs/artists.txt: when the name changes, the
+     playlist this computer remembers is renamed on Spotify.
 
 A no-change refresh costs about 3 API requests. A Spotify or network failure
 ends the run with one line and exit code 1; the next successful run puts
@@ -33,10 +36,9 @@ Flags:
   --dry-run   show what would be written; change nothing on Spotify
   --verify    only compare the existing playlist with your likes
   --full      ignore the local cache: rescan your Liked Songs and look the
-              playlist up in your library again (finds it after a rename,
-              replaces it after a delete)
-  --name/--public  playlist title / visibility
-  --tracker   read the bands from another copy of the tracker page
+              playlist up in your library again (finds it after a rename in
+              the Spotify app, replaces it after a delete)
+  --public    make a newly created playlist public
 
 Environment (handled by run.sh): SPOTIPY_CLIENT_ID, SPOTIPY_CLIENT_SECRET,
 SPOTIPY_REDIRECT_URI=http://127.0.0.1:8888/callback.
@@ -44,6 +46,7 @@ Requires: pip install -r requirements.txt.  Tests: python -m unittest discover -
 """
 
 import argparse
+import difflib
 import errno
 import json
 import os
@@ -61,10 +64,14 @@ from spotipy.oauth2 import SpotifyOAuth, SpotifyOauthError
 from urllib3.util.retry import Retry
 
 SCOPES = "user-library-read playlist-read-private playlist-modify-private playlist-modify-public"
+ARTISTS_FILE = Path("docs/artists.txt")
 ID_FILE = Path("artist_ids.json")
 STATE_FILE = Path(".playlist_state.json")
 FULL_RESCAN_DAYS = 7
 CACHE_VERSION = 2        # raise when the cached fields change, to force one full rescan
+DEFAULT_DESCRIPTION = "Liked songs by the artists in my list, in album order."
+# A line of the artist list that sets something instead of naming an artist.
+SETTING = re.compile(r"(playlist|description)\s*:\s*(.*)", re.I)
 
 # A trailing " - Remastered 2015", " (Deluxe Edition)" or " [Bonus Track]" marks a
 # re-release of the same recording, so the tag is dropped before titles are compared.
@@ -79,11 +86,6 @@ OTHER_RECORDING = re.compile(r"\b(?:live|demos?|acoustic|instrumental|unplugged|
 SAME_LENGTH_MS = 5000    # two tracks this close in length are taken to be one recording
 ALBUM_TYPE_RANK = {"album": 0, "single": 1, "compilation": 2}
 
-# A band entry in the tracker page, wherever it sits and however it is quoted: an opening
-# bracket, three strings, then the album list. Used to check that none was missed.
-JS_STRING = r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
-BAND_ENTRY = re.compile(r"\[\s*" + (JS_STRING + r"\s*,\s*") * 3 + r"\[")
-
 
 # ---------- helpers ----------
 
@@ -92,12 +94,13 @@ def now_iso():
 
 
 def norm(name: str) -> str:
-    """Lowercase, strip accents and punctuation so 'Mgła' == 'Mgla'."""
+    """Lowercase, strip accents and punctuation so 'Mgła' == 'Mgla'. A name made only
+    of symbols, such as '!!!', is kept as written, so that it still differs from '?'."""
     s = unicodedata.normalize("NFKD", name)
     s = "".join(c for c in s if not unicodedata.combining(c))
     s = s.replace("ł", "l").replace("Ł", "l").replace("ø", "o").replace("æ", "ae")
     s = s.lower().replace("&", "and")
-    return "".join(c for c in s if c.isalnum())
+    return "".join(c for c in s if c.isalnum()) or s.strip()
 
 
 def base_title(title: str) -> str:
@@ -141,54 +144,38 @@ def save_json(path: Path, data, sort=False):
     tmp.replace(path)
 
 
-def load_bands_from_tracker(path: Path):
-    """Read band names, in order, from the tracker page: the 'finished before this
-    list' bands first, then every band entry in the phases. A part that can't be read
-    stops the run, because skipping it would drop those bands from the playlist."""
-    def fail(what):
-        sys.exit(f"{path}: can't read {what}. Finished bands must look like "
-                 f'const DONE_BANDS=["Name", "Name"]; and each other band must sit alone on '
-                 f'one line as ["Name", "note", "tag", ["Album|year"]]. Nothing was changed.')
-
-    text = path.read_text(encoding="utf-8")
-    names = []
-    done = re.search(r"const DONE_BANDS\s*=\s*(\[.*?\])\s*;", text, re.S)
-    if done:
-        try:
-            names += json.loads(done.group(1))
-        except ValueError:
-            fail("the DONE_BANDS list")
-        # Blank the list out (keeping line numbers) so it isn't read again as band entries.
-        text = text[:done.start(1)] + "\n" * done.group(1).count("\n") + text[done.end(1):]
-    elif "DONE_BANDS" in text:
-        fail("the DONE_BANDS list")
-    lines = [line for line in text.splitlines()]
-    read = 0
-    for number, line in enumerate(lines, 1):
-        line = line.strip().rstrip(",")
-        if not re.match(r"""\[\s*["']""", line):
+def load_artist_list(path: Path):
+    """Read the artist list. Returns (settings, artist names in order). One artist per
+    line; a line starting with # is a heading and, like a blank line, is skipped here.
+    'Playlist: name' names the playlist and 'Description: text' describes it. An artist
+    listed twice counts once, at the first position."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")      # -sig: Windows Notepad starts a file with a mark
+    except FileNotFoundError:
+        sys.exit(f"{path} not found. It names your playlist and lists your artists, one per line. "
+                 f"./run.sh creates it.")
+    except UnicodeDecodeError:
+        sys.exit(f"{path} can't be read as text. Save it as UTF-8 and run again. Nothing was changed.")
+    settings, artists, seen = {}, [], set()
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
             continue
-        try:
-            name, _note, _tag, albums = json.loads(line)
-        except ValueError:                       # not JSON, or not exactly four items
-            fail(f"the band entry on line {number}")
-        if not isinstance(albums, list):
-            fail(f"the band entry on line {number}")
-        names.append(name)
-        read += 1
-    if not all(isinstance(name, str) for name in names):
-        fail("a band name")
-    # Count the entries a second way that doesn't care about layout. A difference means an
-    # entry sits where the line-by-line read can't see it (lines starting with // are comments).
-    found = len(BAND_ENTRY.findall("\n".join(line for line in lines if not line.strip().startswith("//"))))
-    if found != read:
-        fail(f"{abs(found - read)} of the {max(found, read)} band entries")
-    bands, seen = [], set()
-    for name in names:
-        if norm(name) not in seen:
-            seen.add(norm(name))
-            bands.append(name)
-    return bands
+        setting = SETTING.fullmatch(line)
+        if setting:
+            key = setting.group(1).lower()
+            if key in settings:
+                sys.exit(f"{path}, line {number}: '{setting.group(1)}:' is there twice. Keep one of them. "
+                         f"Nothing was changed.")
+            settings[key] = setting.group(2)
+        elif norm(line) not in seen:
+            seen.add(norm(line))
+            artists.append(line)
+    if not settings.get("playlist"):
+        sys.exit(f"{path} must name your playlist on a line of its own, for example:  Playlist: My Favorites")
+    if not artists:
+        sys.exit(f"{path} lists no artists yet. Add one artist per line, then run again.")
+    return settings, artists
 
 
 # ---------- liked songs (cached) ----------
@@ -292,12 +279,12 @@ def fetch_liked(sp, cache, force_full):
 
 # ---------- matching ----------
 
-def resolve_artist_ids(bands, tracks, save=True):
-    """Map each band to its Spotify artist ID(s): the ID(s) saved in artist_ids.json,
+def resolve_artist_ids(listed, tracks, save=True):
+    """Map each listed artist to its Spotify artist ID(s): the ID(s) saved in artist_ids.json,
     or (first time only) the artist with that name in your likes."""
     saved = load_json(ID_FILE, {}, strict=True)
     if not isinstance(saved, dict):
-        sys.exit(f"{ID_FILE} must map band names to Spotify artist IDs. Nothing was changed.")
+        sys.exit(f"{ID_FILE} must map artist names to Spotify artist IDs. Nothing was changed.")
     candidates = defaultdict(lambda: defaultdict(int))   # norm(name) -> {artist_id: liked count}
     liked = defaultdict(int)                             # artist_id -> liked count
     for t in tracks:
@@ -307,7 +294,7 @@ def resolve_artist_ids(bands, tracks, save=True):
                 liked[a["id"]] += 1
 
     ids, changed = {}, False
-    for name in bands:
+    for name in listed:
         stored = saved.get(name)
         aid = [stored] if isinstance(stored, str) else stored
         if aid and not (isinstance(aid, list) and all(isinstance(i, str) for i in aid)):
@@ -316,13 +303,13 @@ def resolve_artist_ids(bands, tracks, save=True):
         found = candidates.get(norm(name), {})
         if aid:
             # The saved ID was learned by name once. If another artist with that name has
-            # since collected more likes, the first guess may have been the wrong band.
+            # since collected more likes, the first guess may have been the wrong artist.
             other = max((i for i in found if i not in aid), key=found.get, default=None)
             mine = sum(liked[i] for i in aid)
             if other and found[other] > mine:
                 print(f"Warning: you like more songs by another Spotify artist named '{name}' "
                       f"({other}, {found[other]} liked) than by the saved one ({mine} liked). "
-                      f"If {other} is the band you mean, set it in {ID_FILE}.")
+                      f"If {other} is the artist you mean, set it in {ID_FILE}.")
         elif not found:
             continue                                         # no likes yet; learned on a later run
         else:
@@ -331,7 +318,7 @@ def resolve_artist_ids(bands, tracks, save=True):
             if len(found) > 1:
                 options = ", ".join(f"{i} ({n} liked)" for i, n in found.items())
                 print(f"Warning: several Spotify artists are named '{name}': {options}. Using {best}. "
-                      f"If they're the same band, set \"{name}\": [\"id1\", \"id2\"] in {ID_FILE}; "
+                      f"If they're the same artist, set \"{name}\": [\"id1\", \"id2\"] in {ID_FILE}; "
                       f"if not, set the right one there.")
         value = aid[0] if len(aid) == 1 else aid
         if saved.get(name) != value:
@@ -364,14 +351,14 @@ def twin_of(row, kept):
     return None if separate else nearest
 
 
-def select_tracks(bands, ids, tracks):
+def select_tracks(listed, ids, tracks):
     """Match liked tracks by artist ID, collapse duplicate versions, and sort."""
     pos_by_id = {}
-    for pos, name in enumerate(bands):
+    for pos, name in enumerate(listed):
         for aid in ids.get(name, []):
             pos_by_id.setdefault(aid, pos)
 
-    groups = defaultdict(list)                     # (band position, base title) -> liked versions
+    groups = defaultdict(list)                     # (artist position, base title) -> liked versions
     for t in tracks:
         positions = [pos_by_id[a["id"]] for a in t["artists"] if a.get("id") in pos_by_id]
         if not positions:
@@ -415,24 +402,49 @@ def select_tracks(bands, ids, tracks):
 
 # ---------- playlist ----------
 
-def find_playlist(sp, user_id, name, remembered=None):
-    """Find the user's own playlist in their library: the remembered one if it is still
-    there (it may have been renamed in Spotify), else the first one with this name."""
-    by_name, offset = None, 0
+def own_playlists(sp, user_id):
+    """Yield (id, name) for each playlist of the user's own, in library order."""
+    offset = 0
     while True:
         page = sp.current_user_playlists(limit=50, offset=offset)
         for pl in page["items"]:
-            if not pl or pl["owner"]["id"] != user_id:
-                continue
-            if pl["id"] == remembered:
-                return pl["id"]
-            if by_name is None and pl["name"] == name:
-                by_name = pl["id"]
-                if remembered is None:
-                    return by_name
+            if pl and pl["owner"]["id"] == user_id:
+                yield pl["id"], pl["name"]
         if not page["next"]:
-            return by_name
+            return
         offset += 50
+
+
+def find_playlist(sp, user_id, name, remembered=None):
+    """Find the user's own playlist in their library: the remembered one if it is still
+    there (it may have been renamed in Spotify), else the first one with this name."""
+    by_name = None
+    for pid, pl_name in own_playlists(sp, user_id):
+        if pid == remembered:
+            return pid
+        if by_name is None and pl_name == name:
+            by_name = pid
+            if remembered is None:
+                return by_name
+    return by_name
+
+
+def spelling_hints(unmatched, listed, tracks):
+    """For a listed artist without liked songs, point at a liked artist whose name is
+    nearly the same: the usual cause is a typing mistake in the list."""
+    liked = {}
+    for t in tracks:
+        for a in t["artists"]:
+            liked.setdefault(norm(a["name"]), a["name"])
+    for name in listed:
+        liked.pop(norm(name), None)
+    hints = []
+    for name in unmatched:
+        close = difflib.get_close_matches(norm(name), list(liked), n=1, cutoff=0.8)
+        if close:
+            hints.append(f"'{name}' is close to '{liked[close[0]]}', an artist you have liked songs by. "
+                         f"Check the spelling in {ARTISTS_FILE}.")
+    return hints
 
 
 def snapshot_of(sp, pid):
@@ -521,10 +533,7 @@ def make_client():
 
 def run(argv=None):
     ap = argparse.ArgumentParser(description="Build or refresh a Spotify playlist of your Liked Songs "
-                                             "by the bands in your Heavy Rotation Queue tracker page.")
-    ap.add_argument("--tracker", default="docs/index.html",
-                    help="Heavy Rotation Queue page to read bands from (default: docs/index.html)")
-    ap.add_argument("--name", default="Heavy Rotation Favorites", help="playlist name")
+                                             f"by the artists listed in {ARTISTS_FILE}.")
     ap.add_argument("--public", action="store_true", help="make a newly created playlist public")
     ap.add_argument("--dry-run", action="store_true", help="show what would be written; change nothing")
     ap.add_argument("--verify", action="store_true", help="only check the existing playlist; change nothing")
@@ -533,14 +542,9 @@ def run(argv=None):
     args = ap.parse_args(argv)
     read_only = args.dry_run or args.verify
 
-    tracker = Path(args.tracker)
-    if not tracker.exists():
-        sys.exit(f"Tracker page not found at {tracker}. Put the Heavy Rotation Queue HTML there "
-                 f"or pass --tracker <path>.")
-    bands = load_bands_from_tracker(tracker)
-    if not bands:
-        sys.exit(f"No bands found in {tracker}.")
-    print(f"Bands: {len(bands)} from {tracker}.")
+    settings, listed = load_artist_list(ARTISTS_FILE)
+    name = settings["playlist"]
+    print(f"Artists: {len(listed)} from {ARTISTS_FILE}.")
     state = load_state()
     sp = make_client()
     user_id = sp.current_user()["id"]
@@ -550,21 +554,32 @@ def run(argv=None):
     save_json(STATE_FILE, state)          # caching likes is safe in every mode
     tracks = liked["tracks"]
 
-    ids = resolve_artist_ids(bands, tracks, save=not read_only)
-    rows, collapsed = select_tracks(bands, ids, tracks)
+    ids = resolve_artist_ids(listed, tracks, save=not read_only)
+    rows, collapsed = select_tracks(listed, ids, tracks)
     uris = [r["uri"] for r in rows]
-    matched_bands = {r["pos"] for r in rows}
+    matched = {r["pos"] for r in rows}
 
-    print(f"Liked Songs: {len(tracks)} ({how}); {len(rows)} are by {len(matched_bands)} "
-          f"of your {len(bands)} queue bands.")
+    print(f"Liked Songs: {len(tracks)} ({how}); {len(rows)} are by {len(matched)} "
+          f"of your {len(listed)} listed artists.")
     if collapsed:
         print(f"Collapsed {len(collapsed)} duplicate versions (kept the original album track).")
-    unmatched = [name for pos, name in enumerate(bands) if pos not in matched_bands]
+    unmatched = [artist for pos, artist in enumerate(listed) if pos not in matched]
     if unmatched:
-        print(f"No liked songs yet from {len(unmatched)} bands:")
+        print(f"No liked songs yet from {len(unmatched)} artists:")
         print("  " + ", ".join(unmatched))
+        for hint in spelling_hints(unmatched, listed, tracks):
+            print("  " + hint)
+
+    # The playlist follows its name in the artist list. A name that differs from the one
+    # remembered from the last run means the list was edited, so the playlist is renamed.
+    pl = state.get("playlist") or {}
+    old_name = pl.get("name") if pl.get("id") else None
+    renaming = old_name not in (None, name)
 
     if args.dry_run:
+        if renaming:
+            print(f"The playlist's name changed in {ARTISTS_FILE} from '{old_name}' to '{name}'. "
+                  f"A run without --dry-run gives the playlist on Spotify the new name.")
         for drop, keep in collapsed:
             print(f"  duplicate: '{drop['title']}' ({drop['album']}) -> keeping '{keep['title']}' ({keep['album']})")
         for r in rows:
@@ -575,52 +590,74 @@ def run(argv=None):
     # needed. --full always searches the library, which is how a playlist deleted in
     # Spotify gets replaced: Spotify only removes it from the library, so its ID still
     # answers and a plain run can't tell that it is gone.
-    pl = state.get("playlist") or {}
-    if pl.get("name") != args.name:
-        pl = {}
     remembered = pl.get("id")
     if args.full:
         pl = {}
     pid = pl.get("id")
     snapshot = snapshot_of(sp, pid) if pid else None
     if snapshot is None:
-        pid = find_playlist(sp, user_id, args.name, remembered)
+        pid = find_playlist(sp, user_id, name, remembered)
         snapshot = snapshot_of(sp, pid) if pid else None
+    renaming = renaming and pid == remembered
 
     if args.verify:
         if pid is None:
-            sys.exit(f"No playlist named '{args.name}' found to verify.")
+            sys.exit(f"No playlist named '{name}' found to verify.")
+        if renaming:
+            print(f"The playlist's name changed in {ARTISTS_FILE} from '{old_name}' to '{name}'. "
+                  f"A run without --verify gives the playlist on Spotify the new name.")
         sys.exit(0 if verify(playlist_uris(sp, pid), uris, rows) else 1)
 
     if not uris:
-        sys.exit("No matching liked songs found. Check the tracker page and artist_ids.json.")
+        sys.exit(f"No matching liked songs found. Check {ARTISTS_FILE} and {ID_FILE}.")
+
+    if renaming:
+        library = dict(own_playlists(sp, user_id))
+        if pid not in library:
+            # Deleted in Spotify: it still answers by its ID, but renaming it would only
+            # rename a playlist nobody can see.
+            sys.exit(f"The playlist this computer remembers, '{old_name}', is no longer in your Spotify "
+                     f"library. Run ./run.sh --full to carry on with '{name}'. Nothing was changed.")
+        if library[pid] != name:                     # else: already renamed, from another computer
+            if name in library.values():
+                sys.exit(f"You already have another playlist named '{name}'. Rename or delete one of the "
+                         f"two in Spotify, or choose a different name in {ARTISTS_FILE}. Nothing was changed.")
+            sp.playlist_change_details(pid, name=name)
+            print(f"Renamed playlist '{old_name}' to '{name}'.")
+            snapshot = snapshot_of(sp, pid)
+        # A rename is an edit too, whichever computer made it, so the remembered snapshot no
+        # longer says whether the songs changed: forget it, and the songs are compared once
+        # by reading them below. The new name is saved there with them. A run that fails
+        # before that finds the playlist already renamed next time and carries on from here.
+        pl = dict(pl, snapshot_id=None)
 
     if pid is None:
         pid = sp.current_user_playlist_create(
-            args.name, public=args.public,
-            description="Liked songs from my metal discography deep dive, in queue order.")["id"]
-        print(f"Created playlist '{args.name}'.")
+            name, public=args.public,
+            description=settings.get("description") or DEFAULT_DESCRIPTION)["id"]
+        print(f"Created playlist '{name}'.")
     elif snapshot == pl.get("snapshot_id") and uris == pl.get("uris"):
         # Nobody edited the playlist since our last write, and the songs are the same.
-        print(f"Playlist '{args.name}' is already up to date ({len(uris)} tracks). Nothing to change.")
+        print(f"Playlist '{name}' is already up to date ({len(uris)} tracks). Nothing to change.")
         return
     elif pl.get("snapshot_id") is None and playlist_uris(sp, pid) == uris:
-        # First run with the cache: confirm once by reading the playlist.
-        state["playlist"] = {"id": pid, "name": args.name, "snapshot_id": snapshot, "uris": uris}
+        # No snapshot to go by (first run with the cache, or a rename): confirm once by
+        # reading the playlist.
+        state["playlist"] = {"id": pid, "name": name, "snapshot_id": snapshot, "uris": uris}
         save_json(STATE_FILE, state)
-        print(f"Playlist '{args.name}' is already up to date ({len(uris)} tracks). Nothing to change.")
+        print(f"Playlist '{name}' is already up to date ({len(uris)} tracks). Nothing to change.")
         return
 
     # Record which playlist is being written before writing it, without a snapshot: if
     # this run fails part-way, the next one goes to the same playlist and finishes it.
-    state["playlist"] = {"id": pid, "name": args.name}
+    state["playlist"] = {"id": pid, "name": name}
     save_json(STATE_FILE, state)
     new_snapshot = write_playlist(sp, pid, uris)
-    print(f"Wrote {len(uris)} tracks to playlist '{args.name}'.")
+    print(f"Wrote {len(uris)} tracks to playlist '{name}'.")
     if not verify(playlist_uris(sp, pid), uris, rows):
         sys.exit("The playlist on Spotify doesn't match what was just written (see above). "
                  "Run again to rebuild it.")
-    state["playlist"] = {"id": pid, "name": args.name,
+    state["playlist"] = {"id": pid, "name": name,
                          "snapshot_id": new_snapshot or snapshot_of(sp, pid), "uris": uris}
     save_json(STATE_FILE, state)
 
