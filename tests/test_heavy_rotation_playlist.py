@@ -115,6 +115,55 @@ class BuildPlaylist(ScriptCase):
         self.assertFalse(h.ID_FILE.exists())
 
 
+class Duplicates(ScriptCase):
+    """Only re-releases of the same recording collapse into one playlist entry."""
+
+    def like_alpha(self, *songs):
+        """Like songs by Alpha, given as (id, title, extra track fields)."""
+        for number, (tid, title, extra) in enumerate(songs, 1):
+            self.sp.like(track(tid, title, "A", "Alpha", **{"number": number, **extra}))
+
+    def test_reissues_collapse_onto_the_original_album_track(self):
+        self.like_alpha(
+            ("remaster", "Anthem - Remastered 2015", {"album": "Debut (Deluxe Edition)", "date": "2015-01-01"}),
+            ("original", "Anthem", {"album": "Debut", "date": "2001-01-01"}),
+            ("single", "Anthem (Radio Edit)", {"album": "Anthem", "album_type": "single", "ms": 150_000}),
+            ("bonus", "Anthem [Bonus Track]", {"album": "Best Of", "album_type": "compilation"}),
+        )
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("original")])
+
+    def test_other_recordings_of_a_song_are_kept(self):
+        titles = ["Anthem", "Anthem - Live", "Anthem (Live; 2011 Remaster)", "Anthem - Demo / Bonus Track",
+                  "Anthem (Instrumental Edit)", "Anthem (Acoustic Version - Bonus)", "Anthem (Re-Recorded) [Bonus Track]"]
+        self.like_alpha(*[(f"t{n}", title, {}) for n, title in enumerate(titles)])
+        self.run_script()
+        self.assertEqual(len(self.playlist()), len(titles))
+
+    def test_ordinary_words_are_not_read_as_edition_tags(self):
+        # "edit" inside Meditation, "stereo" inside Stereotype, "mono" inside Monolith.
+        titles = ["Ritual", "Ritual (Meditation)", "Signal", "Signal (Stereotype)", "Black Sun", "Black Sun - Monolith"]
+        self.like_alpha(*[(f"t{n}", title, {}) for n, title in enumerate(titles)])
+        self.run_script()
+        self.assertEqual(len(self.playlist()), len(titles))
+
+    def test_two_songs_that_share_a_title_are_both_kept(self):
+        self.like_alpha(
+            ("intro1", "Intro", {"album": "First", "date": "2001-01-01", "ms": 62_000}),
+            ("intro2", "Intro", {"album": "Second", "date": "2005-01-01", "ms": 95_000}),
+        )
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("intro1"), uri("intro2")])
+
+    def test_same_recording_on_a_reissue_album_collapses(self):
+        self.like_alpha(
+            ("reissue", "Anthem", {"album": "Debut (Deluxe Edition)", "date": "2015-01-01", "ms": 201_500}),
+            ("original", "Anthem", {"album": "Debut", "date": "2001-01-01", "ms": 200_000}),
+        )
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("original")])
+
+
 class ArtistMatching(ScriptCase):
     def test_saved_artist_id_wins_over_another_artist_with_the_same_name(self):
         h.save_json(h.ID_FILE, {"Gamma": "G"})

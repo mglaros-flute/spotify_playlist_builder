@@ -17,6 +17,8 @@ How it works:
      artist_ids.json, so a different band with the same name never matches.
   4. Collapses duplicate versions of the same song (remasters, deluxe/bonus
      editions, single vs album version), keeping the original album track.
+     Live, demo, acoustic and re-recorded versions stay, and so do two
+     different songs that share a title.
   5. Orders by band (tracker order), album release date, disc and track number.
   6. Skips the write if nothing changed (checked with the playlist's snapshot
      ID, one request); otherwise fully rebuilds it, so unliked songs drop out,
@@ -51,11 +53,16 @@ ID_FILE = Path("artist_ids.json")
 STATE_FILE = Path(".playlist_state.json")
 FULL_RESCAN_DAYS = 7
 
-# Trailing " - Remastered 2015", " (Deluxe Edition)", " [Bonus Track]" etc. mark the
-# same recording or a re-release; live, demo, acoustic and re-recorded versions are kept.
+# A trailing " - Remastered 2015", " (Deluxe Edition)" or " [Bonus Track]" marks a
+# re-release of the same recording, so the tag is dropped before titles are compared.
+# The words must stand alone ("edit" is not found inside "Meditation"), and a tag that
+# also names a different recording, such as "(Live; 2011 Remaster)", is left in place.
 SUFFIX = re.compile(r"\s*(?:-\s+([^-]+)|\(([^()]*)\)|\[([^\[\]]*)\])\s*$")
-DUP_WORDS = ("remaster", "deluxe", "bonus", "mono", "stereo", "single version",
-             "album version", "radio edit", "explicit", "clean version", "edit")
+EDITION = re.compile(r"\b(?:remaster\w*|deluxe|bonus\w*|mono|stereo|explicit|edit|edition|"
+                     r"(?:single|album|clean) version)\b")
+OTHER_RECORDING = re.compile(r"\b(?:live|demos?|acoustic|instrumental|unplugged|orchestral|"
+                             r"remix\w*|re-?record\w*|rehearsal|sessions?)\b")
+SAME_LENGTH_MS = 5000    # two tracks this close in length are taken to be one recording
 ALBUM_TYPE_RANK = {"album": 0, "single": 1, "compilation": 2}
 
 
@@ -82,7 +89,7 @@ def base_title(title: str) -> str:
         if not m:
             break
         tag = (m.group(1) or m.group(2) or m.group(3) or "").lower()
-        if not any(w in tag for w in DUP_WORDS):
+        if not EDITION.search(tag) or OTHER_RECORDING.search(tag):
             break
         t = t[:m.start()]
     return norm(t)
@@ -141,6 +148,7 @@ def slim(t):
         "name": t["name"],
         "artists": [{"id": a.get("id"), "name": a["name"]} for a in t["artists"]],
         "album": {k: album.get(k) for k in ("name", "release_date", "album_type")},
+        "duration_ms": t.get("duration_ms"),
         "disc_number": t.get("disc_number", 1),
         "track_number": t.get("track_number", 0),
     }
@@ -232,6 +240,16 @@ def resolve_artist_ids(bands, tracks, save=True):
     return ids
 
 
+def same_song(a, b):
+    """Whether two liked tracks with the same base title are versions of one song.
+    An edition tag on either title says they are. Without one the lengths decide: the
+    same recording on a single or a reissue runs the same length, while two songs that
+    only share a title ("Intro" on two albums, a re-recording) do not."""
+    if a["tagged"] or b["tagged"] or not a["ms"] or not b["ms"]:
+        return True
+    return abs(a["ms"] - b["ms"]) <= SAME_LENGTH_MS
+
+
 def select_tracks(bands, ids, tracks):
     """Match liked tracks by artist ID, collapse duplicate versions, and sort."""
     pos_by_id = {}
@@ -239,13 +257,14 @@ def select_tracks(bands, ids, tracks):
         for aid in ids.get(name, []):
             pos_by_id.setdefault(aid, pos)
 
-    best, collapsed = {}, []       # (band position, base title) -> chosen row
+    versions, collapsed = defaultdict(list), []    # (band position, base title) -> songs kept
     for t in tracks:
         positions = [pos_by_id[a["id"]] for a in t["artists"] if a.get("id") in pos_by_id]
         if not positions:
             continue
         pos = min(positions)
         album = t["album"]
+        base = base_title(t["name"])
         row = {
             "pos": pos,
             "date": album.get("release_date") or "",
@@ -255,16 +274,20 @@ def select_tracks(bands, ids, tracks):
             "uri": t["uri"],
             "artist": t["artists"][0]["name"],
             "title": t["name"],
+            "ms": t.get("duration_ms"),
+            "tagged": base != norm(t["name"]),
             "rank": (ALBUM_TYPE_RANK.get(album.get("album_type"), 3), album.get("release_date") or ""),
         }
-        key = (pos, base_title(t["name"]))
-        if key in best:
-            keep, drop = sorted([best[key], row], key=lambda r: r["rank"])
-            best[key] = keep
-            collapsed.append((drop, keep))
+        kept = versions[(pos, base)]
+        twin = next((i for i, other in enumerate(kept) if same_song(other, row)), None)
+        if twin is None:
+            kept.append(row)
         else:
-            best[key] = row
-    rows = sorted(best.values(), key=lambda r: (r["pos"], r["date"], r["album"], r["disc"], r["track"]))
+            keep, drop = sorted([kept[twin], row], key=lambda r: r["rank"])
+            kept[twin] = keep
+            collapsed.append((drop, keep))
+    rows = sorted((row for kept in versions.values() for row in kept),
+                  key=lambda r: (r["pos"], r["date"], r["album"], r["disc"], r["track"]))
     return rows, collapsed
 
 
