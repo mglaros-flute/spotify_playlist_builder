@@ -6,6 +6,7 @@ keeping only tracks by bands in your Heavy Rotation Queue tracker page.
 How it works:
   1. Reads the band list, in tracker order, straight from the Heavy Rotation
      Queue page (docs/index.html), so the tracker is the single source of truth.
+     A band entry that can't be read stops the run instead of being skipped.
      To pin a band to exact Spotify artist(s), set it in artist_ids.json,
      e.g. "Acrania": ["id1", "id2"].
   2. Reads your Liked Songs through a local cache (.playlist_state.json):
@@ -24,16 +25,21 @@ How it works:
      ID, one request); otherwise fully rebuilds it, so unliked songs drop out,
      then reads it back to verify.
 
-A no-change refresh costs about 3 API requests.
+A no-change refresh costs about 3 API requests. A Spotify or network failure
+ends the run with one line and exit code 1; the next successful run puts
+right whatever a failed run left behind.
 
 Flags:
   --dry-run   show what would be written; change nothing on Spotify
   --verify    only compare the existing playlist with your likes
-  --full      force a full rescan of your Liked Songs
+  --full      ignore the local cache: rescan your Liked Songs and look the
+              playlist up again (also replaces a playlist deleted in Spotify)
   --name/--public  playlist title / visibility
+  --tracker   read the bands from another copy of the tracker page
 
 Environment (handled by run.sh): SPOTIPY_CLIENT_ID, SPOTIPY_CLIENT_SECRET,
-SPOTIPY_REDIRECT_URI=http://127.0.0.1:8888/callback.  Requires: pip install spotipy
+SPOTIPY_REDIRECT_URI=http://127.0.0.1:8888/callback.
+Requires: pip install -r requirements.txt.  Tests: python -m unittest discover -s tests
 """
 
 import argparse
@@ -442,7 +448,8 @@ def make_client():
 
 
 def run(argv=None):
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Build or refresh a Spotify playlist of your Liked Songs "
+                                             "by the bands in your Heavy Rotation Queue tracker page.")
     ap.add_argument("--tracker", default="docs/index.html",
                     help="Heavy Rotation Queue page to read bands from (default: docs/index.html)")
     ap.add_argument("--name", default="Heavy Rotation Favorites", help="playlist name")

@@ -3,13 +3,16 @@
 #
 # First run: asks for your Spotify app Client ID and Secret once, saves them
 # to .env in this folder (readable only by you), sets up a Python virtual
-# environment and installs spotipy. Later runs just use the saved values.
+# environment and installs the pinned dependencies from requirements.txt.
+# Later runs just use the saved values.
 #
 # Usage:
 #   ./run.sh               build/refresh the playlist
 #   ./run.sh --dry-run     list matched songs without changing Spotify
+#   ./run.sh --verify      compare the playlist with your likes
+#   ./run.sh --full        ignore the local cache and start from Spotify
 #   ./run.sh --name "My Mix" --public
-#   ./run.sh --reset       re-enter your Spotify credentials
+#   ./run.sh --reset       re-enter your Spotify credentials (must come first)
 set -euo pipefail
 cd "$(dirname "$0")"
 

@@ -1,57 +1,140 @@
 # Spotify Playlist Builder
 
-Builds a private Spotify playlist ("Heavy Rotation Favorites") from your Liked Songs, keeping only tracks by the bands in your Heavy Rotation Queue tracker (`docs/index.html`), ordered by band, then album release date and track number.
+Builds a Spotify playlist, "Heavy Rotation Favorites", from your Liked Songs. It keeps only the songs by bands listed in the [Heavy Rotation Queue](https://michaelglaros.github.io/spotify_playlist_builder/) tracker page (`docs/index.html`) and orders them by band, then by album release date and track number. Run it again after you like or unlike songs, or add a band to the tracker, and the playlist follows.
 
-- Matches by Spotify artist ID (learned once and saved in `artist_ids.json`), so bands with the same name don't mix.
-- Collapses duplicate versions of a song (remasters, deluxe/bonus editions, single vs album version).
-- Caches your Liked Songs locally, so a refresh with no changes costs about 3 API requests.
-- Rebuilds the playlist only when something changed (new likes, unlikes, or manual edits), then verifies it.
+## What it does
+
+- **Matches bands by Spotify artist ID, not by name.** IDs are learned from your likes the first time a band appears and saved in `artist_ids.json`, so two bands with the same name do not mix.
+- **Collapses re-releases of the same recording.** A remaster, a deluxe or bonus edition, or a single version counts as the same song, and the original album track is kept. Live, demo, acoustic and re-recorded versions stay.
+- **Uses few requests.** Liked Songs are cached locally, so a refresh with nothing new costs about three requests to Spotify.
+- **Writes only when something changed,** then reads the playlist back to confirm that it matches.
+- **Stops instead of guessing.** If the tracker page or `artist_ids.json` cannot be read, the run ends with a message and changes nothing.
+
+## Requirements
+
+- macOS or Linux with Bash and Python 3.9 or newer.
+- A Spotify account and your own Spotify developer app. Spotify requires the owner of a personal app to have Premium. See [Spotify's access tiers](https://developer.spotify.com/documentation/web-api/concepts/access-tiers).
 
 ## Setup
 
-1. Create an app at https://developer.spotify.com/dashboard
+1. Create an app at <https://developer.spotify.com/dashboard>.
    - Redirect URI: `http://127.0.0.1:8888/callback`
    - API: Web API
 2. Copy the app's Client ID and Client Secret.
-3. Run:
+3. Run a preview:
 
    ```bash
-   chmod +x run.sh
    ./run.sh --dry-run
    ```
 
-   The first run asks for your Client ID and Secret, saves them to `.env` (readable only by you, never committed), creates a virtual environment, installs `spotipy`, and opens your browser once to approve access.
+   The first run asks for the Client ID and Secret and saves them to `.env`, which only your user can read and which Git ignores. It then creates a virtual environment in `.venv`, installs the pinned dependencies from `requirements.txt`, and opens your browser once so you can approve access.
+4. When the preview looks right, build the playlist:
+
+   ```bash
+   ./run.sh
+   ```
 
 ## Usage
 
-```bash
-./run.sh              # build or refresh the playlist
-./run.sh --dry-run    # preview matches and collapsed duplicates; change nothing
-./run.sh --verify     # compare the playlist with your likes; change nothing
-./run.sh --full       # force a full rescan of your Liked Songs
-./run.sh --name "My Mix" --public
-./run.sh --reset      # re-enter your Spotify credentials
-```
+| Command | What it does |
+| --- | --- |
+| `./run.sh` | Builds the playlist, or refreshes it if it exists. |
+| `./run.sh --dry-run` | Lists the songs it would write and the duplicates it would collapse. Changes nothing on Spotify. |
+| `./run.sh --verify` | Compares the playlist with your likes and lists every difference. Changes nothing. Exits with code 1 when they differ. |
+| `./run.sh --full` | Ignores the local cache: rescans all Liked Songs and looks the playlist up in your library again. |
+| `./run.sh --name "My Mix" --public` | Uses a playlist with another name. `--public` applies only when the playlist is created. |
+| `./run.sh --tracker path/to/page.html` | Reads the bands from another copy of the tracker page. |
+| `./run.sh --reset` | Asks for your Spotify credentials again, then runs as usual. `--reset` must be the first argument. |
 
-## Where the band list comes from
+A run exits with code 0 on success. Any failure exits with a non-zero code and one line that says what went wrong.
 
-The script reads bands, in tracker order, straight from the Heavy Rotation Queue page at `docs/index.html`, so the tracker is the single source of truth. Add a band to the tracker and the next run picks it up.
+## How songs are chosen
 
-`artist_ids.json` maps each band to its Spotify artist ID. It fills in automatically the first time a band shows up in your likes. To pin a band to exact artist(s), edit it, for example when Spotify splits one band across two profiles:
+### Bands
+
+The band list is read from the source of the tracker page, in page order, so the tracker is the only place to maintain it. Add a band there and the next run picks it up. The script reads two things:
+
+- the finished bands, from `const DONE_BANDS=["Name", "Name"];`
+- every other band, one per line, written as `["Name", "note", "tag", ["Album|year"]]`
+
+If one of them cannot be read, the run stops and names the line. It does not skip the entry, because that would quietly remove the band's songs from the playlist.
+
+### Artist IDs
+
+`artist_ids.json` maps each band to its Spotify artist ID. An entry is added the first time one of the band's songs shows up in your likes, by matching the artist name. After that only the ID counts. A song is included when any of its credited artists is a tracker band, so collaborations are included too.
+
+Edit the file to correct a match, or to cover a band that Spotify splits across two profiles:
 
 ```json
 "Acrania": ["6D3PbIyyqH2NaqPZSE6X5N", "2Lvo1Nds7kn1ecNwHqxQZa"]
 ```
 
-## Files that stay local (in .gitignore)
+The script prints a warning when several artists share a band's name, and when another artist with that name has more of your likes than the saved one.
 
-- `.env`: your Spotify Client ID and Secret
-- `.cache`: your Spotify login token
-- `.playlist_state.json`: cached Liked Songs and playlist state
-- `.venv/`: Python virtual environment
+### Duplicate versions
 
-## Notes
+When you like several versions of one song, one of them stays in the playlist:
 
-- Requires Python 3.9+.
-- Uses Spotify's post-February-2026 Web API endpoints (`POST /me/playlists`, `/playlists/{id}/items`).
-- Development-mode Spotify apps have a small request quota. If you hit it, the script stops and tells you when to retry.
+- A title that ends in an edition tag, such as `- Remastered 2015`, `(Deluxe Edition)`, `[Bonus Track]` or `(Radio Edit)`, is treated as the same song as the plain title.
+- Two tracks with the same title count as the same song when their lengths are within five seconds. This catches the same recording on a single or a reissue. An "Intro" on two different albums stays in twice.
+- A tag that names another recording, such as `(Live)`, `- Demo`, `(Acoustic)` or `(Re-Recorded)`, keeps the song separate, even next to an edition word, as in `(Live; 2011 Remaster)`.
+
+Of the versions that collapse, the script keeps an album track over a single, a single over a compilation, and then the earliest release. `--dry-run` lists every collapsed pair.
+
+### Order
+
+Bands appear in tracker order. Within a band, songs are ordered by album release date, then album name, disc and track number.
+
+## Cache and request use
+
+Spotify limits how many requests an app may make (see [rate limits](https://developer.spotify.com/documentation/web-api/concepts/rate-limits)), so the script keeps a local copy of your Liked Songs in `.playlist_state.json`.
+
+- The first run reads all Liked Songs, 50 per request.
+- Later runs read only the songs liked since the previous run.
+- A full rescan happens when the number of liked songs shows that something was unliked, once a week, and with `--full`.
+- The playlist is rewritten only when its songs changed or someone edited it. A rewrite replaces the whole playlist, 100 songs per request, and reads it back to check.
+
+A brief Spotify server error is retried up to three times. A rate limit is never waited out: the run stops and reports it.
+
+## Troubleshooting
+
+**"Spotify rate limit reached for this app."** Spotify has paused the app's requests. The message says how long to wait when Spotify provides that. Nothing is lost: if the run stopped while writing, the next successful run rebuilds the playlist.
+
+**A band's songs are missing.** Every run lists the bands without a matched liked song. If you have liked songs by one of them, the ID saved in `artist_ids.json` probably belongs to another artist with the same name. Replace it with the right ID, which is the part after `/artist/` in the artist's Spotify link.
+
+**Another band's songs appear.** The cause and the fix are the same: correct the band's entry in `artist_ids.json`.
+
+**You deleted the playlist in Spotify and it does not come back.** Spotify only removes a deleted playlist from your library ([playlists](https://developer.spotify.com/documentation/web-api/concepts/playlists)). It still exists under its ID, and the script keeps updating that hidden copy. Run `./run.sh --full` once to create a new playlist.
+
+**Sign-in fails, or you changed the app's credentials.** Run `./run.sh --reset`.
+
+**"can't read the band entry on line N."** Each band in the tracker page must sit alone on one line, in the format shown under [Bands](#bands).
+
+**`artist_ids.json` "is not valid JSON".** A hand edit left a syntax error, often a trailing comma. Fix the line the message points to. The script never overwrites a file it cannot read.
+
+## Files
+
+| File | Purpose | In Git |
+| --- | --- | --- |
+| `heavy_rotation_playlist.py` | The script. | yes |
+| `run.sh` | Sets up credentials and the virtual environment, then runs the script. | yes |
+| `requirements.txt` | Pinned Python dependencies. | yes |
+| `docs/index.html` | The tracker page and band list. | yes |
+| `artist_ids.json` | Map from band to Spotify artist ID. Safe to edit. | yes |
+| `tests/` | Test suite. | yes |
+| `.env` | Your Spotify Client ID and Secret. | no |
+| `.cache` | Your Spotify login token. | no |
+| `.playlist_state.json` | Cached Liked Songs and the playlist's last known state. Safe to delete. | no |
+| `.venv/` | Python virtual environment. | no |
+
+## Development
+
+The tests run the real script against an in-memory stand-in for Spotify, so they need no account and make no requests to Spotify:
+
+```bash
+.venv/bin/python -m unittest discover -s tests
+```
+
+GitHub Actions runs the same command on every push to `main` and on every pull request.
+
+`requirements.txt` pins `spotipy` because the script reaches Spotify's February 2026 endpoints (`POST /me/playlists`, `/playlists/{id}/items`) through spotipy's internal request helpers. The tests check the exact requests the script sends, so run them after changing the pin.
