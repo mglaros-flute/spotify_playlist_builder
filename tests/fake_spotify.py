@@ -34,14 +34,18 @@ class FakeSpotify:
 
     # ----- what a person does in the Spotify app -----
 
-    def like(self, *tracks):
+    def like(self, *tracks, at=None):
+        """Like tracks one after another (or all at the time `at`). Liking a song that is
+        already liked moves it to the top with a new time, as Spotify does. A track of
+        None stands for a saved item whose track Spotify no longer returns."""
         for t in tracks:
-            self.unlike(t["id"])
+            if t:
+                self.unlike(t["id"])
             stamp = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=next(self._tick))
-            self.liked.insert(0, {"added_at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"), "track": t})
+            self.liked.insert(0, {"added_at": at or stamp.strftime("%Y-%m-%dT%H:%M:%SZ"), "track": t})
 
     def unlike(self, tid):
-        self.liked = [i for i in self.liked if i["track"]["id"] != tid]
+        self.liked = [i for i in self.liked if (i["track"] or {}).get("id") != tid]
 
     def edit_playlist(self, pid, uris):
         self.playlists[pid]["uris"] = list(uris)

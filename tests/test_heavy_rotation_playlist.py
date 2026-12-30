@@ -6,6 +6,7 @@ Run them with:  python -m unittest discover -s tests
 
 import contextlib
 import io
+import json
 import os
 import sys
 import tempfile
@@ -251,6 +252,100 @@ class SavedArtistIds(ScriptCase):
         self.sp.like(track("a2", "Closer", "A", "Alpha", number=2))
         self.run_script()
         self.assertEqual(self.playlist(), [uri("a1"), uri("a2")])
+
+
+class LikedSongsCache(ScriptCase):
+    """Later runs read only what was liked since the last run, and still end up exact."""
+
+    def setUp(self):
+        super().setUp()
+        self.songs = [track(f"a{n:03d}", f"Song {n}", "A", "Alpha", number=n) for n in range(1, 121)]
+        self.sp.like(*self.songs)
+        self.run_script()
+        self.sp.calls.clear()
+
+    def saved_track_requests(self):
+        return self.sp.calls.count(("GET", "me/tracks"))
+
+    def liked_uris(self):
+        """Every liked song, ordered as the playlist should be (all are by one band)."""
+        tracks = [i["track"] for i in self.sp.liked if i["track"] and not i["track"]["is_local"]]
+        return [t["uri"] for t in sorted(tracks, key=lambda t: t["track_number"])]
+
+    def edit_cache(self, **changes):
+        state = json.loads(h.STATE_FILE.read_text(encoding="utf-8"))
+        for key, value in changes.items():
+            if value is None:
+                state["liked"].pop(key, None)
+            else:
+                state["liked"][key] = value
+        h.STATE_FILE.write_text(json.dumps(state), encoding="utf-8")
+
+    def test_new_likes_are_read_without_a_full_rescan(self):
+        self.sp.like(*[track(f"n{n:03d}", f"New {n}", "A", "Alpha", number=200 + n) for n in range(60)])
+        out = self.run_script()
+        self.assertIn("incremental (+60 new)", out)
+        self.assertEqual(self.saved_track_requests(), 2)          # 60 new songs span two pages of 50
+        self.assertEqual(self.playlist(), self.liked_uris())
+
+    def test_unlike_is_noticed_and_the_song_leaves_the_playlist(self):
+        self.sp.unlike("a050")
+        out = self.run_script()
+        self.assertIn("full rescan", out)
+        self.assertEqual(self.playlist(), self.liked_uris())
+        self.assertNotIn(uri("a050"), self.playlist())
+
+    def test_relike_does_not_hide_other_changes(self):
+        # A re-liked song jumps to the top of Liked Songs. Stopping at the first song
+        # already in the cache would miss the new like below it and the unlike.
+        self.sp.like(track("new", "Brand New", "A", "Alpha", number=500))
+        self.sp.like(self.songs[30])
+        self.sp.unlike("a050")
+        self.run_script()
+        self.assertEqual(self.playlist(), self.liked_uris())
+        self.assertIn(uri("new"), self.playlist())
+        self.assertNotIn(uri("a050"), self.playlist())
+
+    def test_relike_alone_changes_nothing_and_needs_no_rescan(self):
+        self.sp.like(self.songs[30])
+        out = self.run_script()
+        self.assertIn("incremental (+0 new)", out)
+        self.assertEqual(self.saved_track_requests(), 1)
+        self.assertEqual(self.sp.writes, [])
+
+    def test_song_liked_in_the_same_second_as_the_newest_cached_one_is_found(self):
+        self.sp.like(track("twin", "Same Second", "A", "Alpha", number=500), at=self.sp.liked[0]["added_at"])
+        self.run_script()
+        self.assertIn(uri("twin"), self.playlist())
+
+    def test_local_files_and_missing_tracks_are_skipped(self):
+        self.sp.like({**track("local", "My Rip", "A", "Alpha"), "is_local": True}, None)
+        self.run_script()
+        self.assertEqual(self.playlist(), self.liked_uris())
+        self.sp.calls.clear()
+        out = self.run_script()                                   # and they don't force rescans later
+        self.assertIn("incremental (+0 new)", out)
+        self.assertEqual(self.saved_track_requests(), 1)
+
+    def test_cache_older_than_a_week_is_rescanned(self):
+        self.edit_cache(full_at="2020-01-01T00:00:00+00:00")
+        self.assertIn("full rescan", self.run_script())
+
+    def test_cache_written_by_an_older_version_is_rescanned(self):
+        self.edit_cache(version=None, newest=None)
+        self.assertIn("full rescan", self.run_script())
+
+    def test_full_flag_forces_a_rescan(self):
+        self.assertIn("incremental", self.run_script())
+        self.assertIn("full rescan", self.run_script("--full"))
+
+    def test_no_matching_likes_stops_without_emptying_the_playlist(self):
+        for song in self.songs:
+            self.sp.unlike(song["id"])
+        with self.assertRaises(SystemExit) as stop:
+            self.run_script()
+        self.assertIn("No matching liked songs", str(stop.exception))
+        self.assertEqual(len(self.playlist()), 120)
 
 
 class ArtistMatching(ScriptCase):

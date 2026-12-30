@@ -52,6 +52,7 @@ SCOPES = "user-library-read playlist-read-private playlist-modify-private playli
 ID_FILE = Path("artist_ids.json")
 STATE_FILE = Path(".playlist_state.json")
 FULL_RESCAN_DAYS = 7
+CACHE_VERSION = 2        # raise when the cached fields change, to force one full rescan
 
 # A trailing " - Remastered 2015", " (Deluxe Edition)" or " [Bonus Track]" marks a
 # re-release of the same recording, so the tag is dropped before titles are compared.
@@ -180,51 +181,63 @@ def slim(t):
 
 
 def full_scan(sp):
-    tracks, offset, total = [], 0, 0
+    tracks, offset, total, newest = [], 0, 0, ""
     while True:
         page = sp.current_user_saved_tracks(limit=50, offset=offset)
         total = page["total"]
+        if offset == 0 and page["items"]:
+            newest = page["items"][0].get("added_at") or ""
         tracks += [slim(i["track"]) for i in page["items"] if usable(i.get("track"))]
         if not page["next"]:
             break
         offset += 50
-    return {"tracks": tracks, "total": total, "full_at": now_iso()}
+    return {"version": CACHE_VERSION, "tracks": tracks, "total": total, "newest": newest,
+            "full_at": now_iso()}
 
 
 def fetch_liked(sp, cache, force_full):
-    """Return (liked cache dict, how it was fetched). Liked Songs come newest first,
-    so an incremental fetch stops at the first song already in the cache."""
+    """Return (liked cache dict, how it was fetched). Liked Songs come newest first and
+    each carries the time it was liked, so an incremental fetch reads only the songs
+    liked after the newest one seen on the previous run."""
     tracks = cache.get("tracks") or []
     full_at = cache.get("full_at")
-    stale = (not full_at or
+    since = cache.get("newest")
+    stale = (cache.get("version") != CACHE_VERSION or not full_at or
              (datetime.now(timezone.utc) - datetime.fromisoformat(full_at)).days >= FULL_RESCAN_DAYS)
-    if force_full or not tracks or stale:
+    if force_full or not tracks or not since or stale:
         return full_scan(sp), "full rescan"
 
     known = {t["id"] for t in tracks}
-    new, raw_new, offset, total, hit_known = [], 0, 0, None, False
-    while not hit_known:
+    new, added, reliked, offset, newest, caught_up = [], 0, 0, 0, since, False
+    while not caught_up:
         page = sp.current_user_saved_tracks(limit=50, offset=offset)
         total = page["total"]
+        if offset == 0 and page["items"]:
+            newest = page["items"][0].get("added_at") or since
         for item in page["items"]:
-            t = item.get("track")
-            if usable(t) and t["id"] in known:
-                hit_known = True
+            if (item.get("added_at") or "") <= since:
+                caught_up = True
                 break
-            raw_new += 1
-            if usable(t):
+            added += 1
+            t = item.get("track")
+            if not usable(t):
+                continue
+            if t["id"] in known:
+                reliked += 1              # unliked and liked again: already in the cache
+            else:
+                known.add(t["id"])
                 new.append(slim(t))
         if not page["next"]:
             break
         offset += 50
 
-    # If the total doesn't equal old total + new items, something was unliked
-    # (or re-liked out of order): fall back to a full rescan to stay exact.
-    if total != cache.get("total", -1) + raw_new:
+    # Each song liked since the previous run adds one to the total, except a re-liked one,
+    # which was counted before. Any other total means something was unliked (or liked
+    # while this was running): fall back to a full rescan to stay exact.
+    if total != cache.get("total", -1) + added - reliked:
         return full_scan(sp), "full rescan (likes were removed)"
-    new_ids = {t["id"] for t in new}
-    merged = new + [t for t in tracks if t["id"] not in new_ids]
-    return {"tracks": merged, "total": total, "full_at": full_at}, f"incremental (+{len(new)} new)"
+    return ({"version": CACHE_VERSION, "tracks": new + tracks, "total": total, "newest": newest,
+             "full_at": full_at}, f"incremental (+{len(new)} new)")
 
 
 # ---------- matching ----------
