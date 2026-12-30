@@ -14,27 +14,53 @@ Builds a Spotify playlist, "Heavy Rotation Favorites", from your Liked Songs. It
 
 ## Requirements
 
-- macOS or Linux with Bash and Python 3.9 or newer.
-- A Spotify account and your own Spotify developer app. Spotify requires the owner of a personal app to have Premium. See [Spotify's access tiers](https://developer.spotify.com/documentation/web-api/concepts/access-tiers).
+- macOS or Linux with Bash, Git and Python 3.9 or newer. Check with `python3 --version`. On Debian and Ubuntu, also install the `python3-venv` package.
+- A web browser on the same computer, for the one-time Spotify sign-in.
+- A Spotify Premium account. In step 2 you create your own Spotify developer app, and Spotify lets an app's owner use the Web API only with Premium. See [Spotify's access tiers](https://developer.spotify.com/documentation/web-api/concepts/access-tiers).
 
 ## Setup
 
-1. Create an app at <https://developer.spotify.com/dashboard>.
-   - Redirect URI: `http://127.0.0.1:8888/callback`
-   - API: Web API
-2. Copy the app's Client ID and Client Secret.
-3. Run a preview:
+You do this once.
+
+1. **Get the code.**
+
+   ```bash
+   git clone https://github.com/michaelglaros/spotify_playlist_builder.git
+   cd spotify_playlist_builder
+   ```
+
+2. **Create a Spotify app.** Open <https://developer.spotify.com/dashboard>, sign in with the Spotify account whose Liked Songs you want to use, and click **Create app**. Fill in the form:
+   - **App name** and **App description:** anything you like, for example "Playlist builder".
+   - **Redirect URI:** `http://127.0.0.1:8888/callback`, exactly as written here. Spotify does not accept `localhost`.
+   - If the form asks which API you plan to use, select **Web API**.
+   - Accept the terms and click **Save**.
+
+3. **Find the app's credentials.** The app's page shows the **Client ID**, and **View client secret** shows the **Client Secret**. Keep the secret private, as you would a password.
+
+4. **Run a preview.**
 
    ```bash
    ./run.sh --dry-run
    ```
 
-   The first run asks for the Client ID and Secret and saves them to `.env`, which only your user can read and which Git ignores. It then creates a virtual environment in `.venv`, installs the pinned dependencies from `requirements.txt`, and opens your browser once so you can approve access.
-4. When the preview looks right, build the playlist:
+   The first run sets everything up:
+   - It asks for the Client ID and the Client Secret. Paste each one and press Enter. The secret stays hidden while you paste it. Both are saved in `.env`, which only your user can read and which Git ignores.
+   - It creates a Python virtual environment in `.venv` and installs the exact package versions listed in `requirements.txt`.
+   - It opens a Spotify page in your browser that asks you to approve access. Approve with the same Spotify account that created the app. The browser then shows "Authentication status: successful" and you can close the tab. The login is saved in `.cache`, so later runs skip this step.
+
+   The preview then reads your Liked Songs and prints the songs the playlist would contain, the duplicate versions it would leave out, and the bands with no liked songs yet. It changes nothing on Spotify.
+
+5. **Build the playlist.**
 
    ```bash
    ./run.sh
    ```
+
+   The playlist "Heavy Rotation Favorites" appears in your Spotify library. It is private unless you add `--public` on this first build.
+
+Run `./run.sh` again whenever you like or unlike songs or change the band list. If a step fails, see [Troubleshooting](#troubleshooting).
+
+The bands come from the tracker page in `docs/index.html`. To build the playlist from your own bands, edit the list in that file before step 4. [Bands](#bands) describes the format.
 
 ## Usage
 
@@ -101,6 +127,14 @@ A brief Spotify server error is retried up to three times. A rate limit is never
 
 ## Troubleshooting
 
+**The browser shows "INVALID_CLIENT: Invalid redirect URI".** The redirect URI saved in your Spotify app differs from `http://127.0.0.1:8888/callback`. Open the app on the dashboard, edit it under Basic Information, and make the two match character for character. Then press Ctrl-C in the terminal and run again.
+
+**The browser shows another Spotify error, the terminal says "Spotify sign-in failed", or you changed the app's credentials.** The saved Client ID or Client Secret is wrong. Press Ctrl-C if the script is still waiting, then run `./run.sh --reset` and enter both again.
+
+**"Spotify sign-in needs the port in http://127.0.0.1:8888/callback, and another program on this computer is using it."** The first sign-in listens on port 8888 for the browser's answer. Jupyter uses the same port by default. `lsof -i :8888` shows which program holds it. Close that program and run again.
+
+**"Spotify returned an error (403)."** Spotify refused the request for this account. A personal app works only while its owner has Premium, and only for the owner and the accounts the owner added under User Management ([access tiers](https://developer.spotify.com/documentation/web-api/concepts/access-tiers)). If the browser was signed in to another Spotify account when you approved access, sign out of Spotify there, delete `.cache` in this folder, and run again.
+
 **"Spotify rate limit reached for this app."** Spotify has paused the app's requests. The message says how long to wait when Spotify provides that. Nothing is lost: if the run stopped while writing, the next successful run rebuilds the playlist.
 
 **A band's songs are missing.** Every run lists the bands without a matched liked song. If you have liked songs by one of them, the ID saved in `artist_ids.json` probably belongs to another artist with the same name. Replace it with the right ID, which is the part after `/artist/` in the artist's Spotify link.
@@ -108,8 +142,6 @@ A brief Spotify server error is retried up to three times. A rate limit is never
 **Another band's songs appear.** The cause and the fix are the same: correct the band's entry in `artist_ids.json`.
 
 **You deleted the playlist in Spotify and it does not come back.** Spotify only removes a deleted playlist from your library ([playlists](https://developer.spotify.com/documentation/web-api/concepts/playlists)). It still exists under its ID, and the script keeps updating that hidden copy. Run `./run.sh --full` once to create a new playlist.
-
-**Sign-in fails, or you changed the app's credentials.** Run `./run.sh --reset`.
 
 **"can't read the band entry on line N."** Each band in the tracker page must sit alone on one line, in the format shown under [Bands](#bands).
 
@@ -121,7 +153,7 @@ A brief Spotify server error is retried up to three times. A rate limit is never
 | --- | --- | --- |
 | `heavy_rotation_playlist.py` | The script. | yes |
 | `run.sh` | Sets up credentials and the virtual environment, then runs the script. | yes |
-| `requirements.txt` | Pinned Python dependencies. | yes |
+| `requirements.txt` | Exact version of every Python package the script installs. | yes |
 | `docs/index.html` | The tracker page and band list. | yes |
 | `artist_ids.json` | Map from band to Spotify artist ID. Safe to edit. | yes |
 | `tests/` | Test suite. | yes |
@@ -132,7 +164,16 @@ A brief Spotify server error is retried up to three times. A rate limit is never
 
 ## Development
 
-The tests run the real script against a stand-in for Spotify that lives inside the test process, so they need no account and make no requests to Spotify:
+The tests run the real script against a stand-in for Spotify that lives inside the test process, and `run.sh` against a stand-in for `python3`. They need no Spotify account, make no requests to Spotify and install nothing.
+
+If `./run.sh` has not created `.venv` yet, create it first:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+Then run the tests:
 
 ```bash
 .venv/bin/python -m unittest discover -s tests
@@ -140,4 +181,6 @@ The tests run the real script against a stand-in for Spotify that lives inside t
 
 GitHub Actions runs the same command on every push to `main` and on every pull request, on Python 3.9 and 3.14.
 
-`requirements.txt` pins `spotipy` because the script reaches Spotify's February 2026 endpoints (`POST /me/playlists`, `/playlists/{id}/items`) through spotipy's internal request helpers. The tests check the exact requests the script sends, so run them after changing the pin.
+`requirements.txt` lists an exact version for every package, including the ones `spotipy` pulls in, so `run.sh` and CI build the same environment on Python 3.9 through 3.14. `run.sh` installs from it on first use and again whenever the file changes.
+
+The pin on `spotipy` matters most: the script reaches Spotify's February 2026 endpoints (`POST /me/playlists`, `/playlists/{id}/items`) through spotipy's internal request helpers. The tests check the exact requests the script sends, so run them after changing any version. The file's header says how to refresh the versions.

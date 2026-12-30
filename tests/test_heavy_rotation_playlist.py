@@ -1,18 +1,24 @@
-"""Tests for heavy_rotation_playlist.py. They run the real script against a fake Spotify
-that lives inside the test process (tests/fake_spotify.py), so they need no account and
-send nothing to Spotify.
+"""Tests for heavy_rotation_playlist.py and run.sh. They run the real script against a fake
+Spotify that lives inside the test process (tests/fake_spotify.py), and run.sh against a
+stand-in for python3, so they need no account, install nothing and send nothing to Spotify.
 
 Run them with:  python -m unittest discover -s tests
 """
 
 import contextlib
+import errno
 import io
 import itertools
 import json
 import os
+import shutil
+import socket
+import stat
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -553,6 +559,60 @@ class ErrorMessages(unittest.TestCase):
     def test_network_failure_is_named(self):
         self.assertIn("Couldn't reach Spotify", self.message_for(requests.ConnectionError("no route")))
 
+    def test_an_unrelated_system_error_is_not_reported_as_a_busy_port(self):
+        with mock.patch.object(h, "run", side_effect=PermissionError(errno.EACCES, "denied")):
+            self.assertRaises(PermissionError, h.main)
+
+
+class FirstSignIn(unittest.TestCase):
+    """The script's real Spotify client, in an empty folder with made-up credentials. The
+    sign-in address points at a port that this test keeps busy, and opening the browser is
+    blocked, so nothing here reaches Spotify."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(folder.name)
+        busy = socket.socket()
+        self.addCleanup(busy.close)
+        busy.bind(("127.0.0.1", 0))
+        busy.listen(1)
+        self.address = f"http://127.0.0.1:{busy.getsockname()[1]}/callback"
+        for patcher in (
+            mock.patch.dict(os.environ, {"SPOTIPY_CLIENT_ID": "id", "SPOTIPY_CLIENT_SECRET": "secret",
+                                         "SPOTIPY_REDIRECT_URI": self.address}),
+            mock.patch("spotipy.oauth2.SpotifyOAuth._open_auth_url",
+                       side_effect=AssertionError("the sign-in went as far as opening a browser")),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def printed_by_make_client(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            h.make_client()
+        return out.getvalue()
+
+    def test_first_run_says_that_it_waits_for_the_browser(self):
+        self.assertIn("browser", self.printed_by_make_client())
+        self.assertIn("Ctrl-C", self.printed_by_make_client())
+
+    def test_later_runs_with_a_saved_login_say_nothing(self):
+        Path(".cache").write_text(json.dumps({"access_token": "t", "scope": h.SCOPES}), encoding="utf-8")
+        self.assertEqual(self.printed_by_make_client(), "")
+
+    def test_sign_in_port_in_use_is_one_line_that_names_the_address(self):
+        def first_request():
+            h.make_client().current_user()
+
+        with mock.patch.object(h, "run", first_request), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(SystemExit) as stop:
+            h.main()
+        self.assertNotIn("\n", str(stop.exception))
+        self.assertIn(self.address, str(stop.exception))
+        self.assertIn("another program", str(stop.exception))
+
 
 class LocalServerCase(unittest.TestCase):
     """Points the real spotipy client, with the script's HTTP session, at a local server."""
@@ -912,6 +972,109 @@ class FindingThePlaylist(ScriptCase):
         self.assertEqual(list(self.sp.library()), [pid])
         self.assertEqual(self.playlist(), [uri("a1"), uri("a2")])
 
+
+# A stand-in for python3. It answers the version check, and "python3 -m venv" builds a
+# virtual environment whose pip and python only write down how they were called. python
+# also writes down the credentials it was given.
+STAND_IN_PYTHON3 = r"""#!/bin/sh
+echo "python3 $*" >> calls
+case "$1" in
+-c) exit "$PYTHON_TOO_OLD" ;;
+-m) case " $* " in *" --clear "*) rm -rf .venv ;; esac
+    mkdir -p .venv/bin
+    echo 'PATH="$PWD/.venv/bin:$PATH"' > .venv/bin/activate
+    printf '#!/bin/sh\necho "pip $*" >> calls\n' > .venv/bin/pip
+    printf '#!/bin/sh\n{ printf python; for a in "$@"; do printf " <%%s>" "$a"; done\n' > .venv/bin/python
+    printf 'echo " [$SPOTIPY_CLIENT_ID $SPOTIPY_REDIRECT_URI]"; } >> calls\n' >> .venv/bin/python
+    chmod +x .venv/bin/pip .venv/bin/python ;;
+esac
+"""
+INSTALL = "pip install --quiet -r requirements.txt"
+SIGN_IN_ADDRESS = "http://127.0.0.1:8888/callback"
+
+
+@unittest.skipUnless(shutil.which("bash"), "run.sh needs bash")
+class RunScript(unittest.TestCase):
+    """run.sh in an empty folder, with the stand-in python3 first on the PATH, so that
+    nothing is installed and the playlist script itself never starts."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name).resolve()
+        shutil.copy(ROOT / "run.sh", self.folder)
+        (self.folder / "requirements.txt").write_text("spotipy==2.26.1\n", encoding="utf-8")
+        (self.folder / "bin").mkdir()
+        python3 = self.folder / "bin" / "python3"
+        python3.write_text(STAND_IN_PYTHON3, encoding="utf-8")
+        python3.chmod(0o755)
+
+    def run_script(self, *args, typed="", python_too_old=False):
+        env = {"PATH": os.pathsep.join([str(self.folder / "bin"), "/usr/bin", "/bin"]),
+               "PYTHON_TOO_OLD": "1" if python_too_old else "0"}
+        return subprocess.run([shutil.which("bash"), "run.sh", *args], cwd=self.folder, env=env,
+                              input=typed, capture_output=True, text=True, timeout=60)
+
+    def calls(self):
+        """What python3, pip and python were asked to do since the last look."""
+        log = self.folder / "calls"
+        if not log.exists():
+            return []
+        lines = log.read_text(encoding="utf-8").splitlines()
+        log.unlink()
+        return lines
+
+    def started(self, *args, client_id="my-id"):
+        """The line python leaves when run.sh starts the playlist script with these arguments."""
+        given = " ".join(f"<{arg}>" for arg in ("heavy_rotation_playlist.py", *args))
+        return f"python {given} [{client_id} {SIGN_IN_ADDRESS}]"
+
+    def test_first_run_saves_the_credentials_for_this_user_only_and_sets_up_python(self):
+        done = self.run_script("--dry-run", typed="my-id\nmy-secret\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("https://developer.spotify.com/dashboard", done.stdout)
+        saved = self.folder / ".env"
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o600)
+        self.assertIn("SPOTIPY_CLIENT_SECRET=my-secret", saved.read_text(encoding="utf-8"))
+        self.assertEqual(self.calls()[-3:], ["python3 -m venv --clear .venv", INSTALL, self.started("--dry-run")])
+
+    def test_later_runs_ask_for_nothing_and_install_nothing(self):
+        self.run_script(typed="my-id\nmy-secret\n")
+        self.calls()
+        done = self.run_script("--name", "My Mix", "--public")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.calls(), [self.started("--name", "My Mix", "--public")])
+
+    def test_changed_requirements_are_installed_again(self):
+        self.run_script(typed="my-id\nmy-secret\n")
+        self.calls()
+        later = time.time() + 60
+        os.utime(self.folder / "requirements.txt", (later, later))
+        self.run_script()
+        self.assertEqual(self.calls()[0], INSTALL)
+
+    def test_reset_forgets_the_credentials_and_the_saved_login(self):
+        self.run_script(typed="old-id\nold-secret\n")
+        (self.folder / ".cache").write_text("saved login", encoding="utf-8")
+        self.calls()
+        done = self.run_script("--reset", "--dry-run", typed="new-id\nnew-secret\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertFalse((self.folder / ".cache").exists())
+        self.assertEqual(self.calls(), [self.started("--dry-run", client_id="new-id")])
+
+    def test_environment_left_unfinished_by_an_interrupted_first_run_is_built_again(self):
+        (self.folder / ".venv").mkdir()                # no activate script inside yet
+        (self.folder / ".venv" / ".installed").touch()
+        done = self.run_script(typed="my-id\nmy-secret\n")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.calls()[-2:], [INSTALL, self.started()])
+
+    def test_python_older_than_3_9_is_refused_in_one_line(self):
+        done = self.run_script(typed="my-id\nmy-secret\n", python_too_old=True)
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(len(done.stderr.splitlines()), 1, done.stderr)
+        self.assertIn("Python 3.9 or newer", done.stderr)
+        self.assertFalse((self.folder / ".venv").exists())
 
 
 

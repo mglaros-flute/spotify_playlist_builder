@@ -44,7 +44,9 @@ Requires: pip install -r requirements.txt.  Tests: python -m unittest discover -
 """
 
 import argparse
+import errno
 import json
+import os
 import re
 import sys
 import unicodedata
@@ -508,8 +510,12 @@ def retry_session(backoff=1):
 
 
 def make_client():
-    return spotipy.Spotify(auth_manager=SpotifyOAuth(scope=SCOPES, open_browser=True),
-                           requests_session=retry_session())
+    auth = SpotifyOAuth(scope=SCOPES, open_browser=True)
+    if not auth.cache_handler.get_cached_token():
+        # The first sign-in waits, with nothing on screen, for the browser to answer.
+        print("Opening your browser so you can approve access to your Spotify account. "
+              "If the browser shows an error instead, press Ctrl-C and see Troubleshooting in README.md.")
+    return spotipy.Spotify(auth_manager=auth, requests_session=retry_session())
 
 
 def run(argv=None):
@@ -640,6 +646,12 @@ def main():
     except requests.RequestException as e:
         sys.exit(f"Couldn't reach Spotify ({type(e).__name__}). Check your connection and run again. "
                  f"{rebuilds}")
+    except OSError as e:
+        # The first sign-in listens on the redirect address for the browser's answer.
+        if e.errno != errno.EADDRINUSE:
+            raise
+        sys.exit(f"Spotify sign-in needs the port in {os.environ.get('SPOTIPY_REDIRECT_URI')}, and another "
+                 "program on this computer is using it. Close that program and run again.")
 
 
 if __name__ == "__main__":
