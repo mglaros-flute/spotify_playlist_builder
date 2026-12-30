@@ -183,4 +183,4 @@ GitHub Actions runs the same command on every push to `main` and on every pull r
 
 `requirements.txt` lists an exact version for every package, including the ones `spotipy` pulls in, so `run.sh` and CI build the same environment on Python 3.9 through 3.14. `run.sh` installs from it on first use and again whenever the file changes.
 
-The pin on `spotipy` matters most: the script reaches Spotify's February 2026 endpoints (`POST /me/playlists`, `/playlists/{id}/items`) through spotipy's internal request helpers. The tests check the exact requests the script sends, so run them after changing any version. The file's header says how to refresh the versions.
+The script talks to Spotify only through spotipy's public methods, and a test fails if a call to an internal one is added. A group of tests runs the real spotipy client against a local server and checks the exact requests it sends for the script. Run the tests after changing any version: a failure there shows which request the upgrade changed. The file's header says how to refresh the versions.
