@@ -2,6 +2,8 @@
 
 Builds a Spotify playlist, "Heavy Rotation Favorites", from your Liked Songs. It keeps only the songs by bands listed in the [Heavy Rotation Queue](https://michaelglaros.github.io/spotify_playlist_builder/) tracker page (`docs/index.html`) and orders them by band, then by album release date and track number. Run it again after you like or unlike songs, or add a band to the tracker, and the playlist follows.
 
+**Live tracker page:** <https://michaelglaros.github.io/spotify_playlist_builder/>
+
 ## What it does
 
 - **Matches bands by Spotify artist ID, not by name.** IDs are learned from your likes the first time a band appears and saved in `artist_ids.json`, so two bands with the same name do not mix.
@@ -40,8 +42,8 @@ Builds a Spotify playlist, "Heavy Rotation Favorites", from your Liked Songs. It
 | --- | --- |
 | `./run.sh` | Builds the playlist, or refreshes it if it exists. |
 | `./run.sh --dry-run` | Lists the songs it would write and the duplicates it would collapse. Changes nothing on Spotify. |
-| `./run.sh --verify` | Compares the playlist with your likes and lists every difference. Changes nothing. Exits with code 1 when they differ. |
-| `./run.sh --full` | Ignores the local cache: rescans all Liked Songs and looks the playlist up in your library again. |
+| `./run.sh --verify` | Compares the playlist with your likes and lists the differences, up to 25 of each kind. Changes nothing. Exits with code 1 when they differ. |
+| `./run.sh --full` | Ignores the local cache: rescans all Liked Songs and looks the playlist up in your library again. It finds the playlist even if you renamed it in Spotify, and creates a new one if you deleted it. |
 | `./run.sh --name "My Mix" --public` | Uses a playlist with another name. `--public` applies only when the playlist is created. |
 | `./run.sh --tracker path/to/page.html` | Reads the bands from another copy of the tracker page. |
 | `./run.sh --reset` | Asks for your Spotify credentials again, then runs as usual. `--reset` must be the first argument. |
@@ -57,7 +59,7 @@ The band list is read from the source of the tracker page, in page order, so the
 - the finished bands, from `const DONE_BANDS=["Name", "Name"];`
 - every other band, one per line, written as `["Name", "note", "tag", ["Album|year"]]`
 
-If one of them cannot be read, the run stops and names the line. It does not skip the entry, because that would quietly remove the band's songs from the playlist.
+If one of them cannot be read, the run stops and says which. It does not skip the entry, because that would quietly remove the band's songs from the playlist. The script also counts the band entries in a second way that ignores layout, so an entry that shares its line with other code is reported too. A line that starts with `//` is a comment and is ignored.
 
 ### Artist IDs
 
@@ -75,11 +77,12 @@ The script prints a warning when several artists share a band's name, and when a
 
 When you like several versions of one song, one of them stays in the playlist:
 
-- A title that ends in an edition tag, such as `- Remastered 2015`, `(Deluxe Edition)`, `[Bonus Track]` or `(Radio Edit)`, is treated as the same song as the plain title.
-- Two tracks with the same title count as the same song when their lengths are within five seconds. This catches the same recording on a single or a reissue. An "Intro" on two different albums stays in twice.
+- A title that ends in an edition tag, such as `- Remastered 2015`, `(Deluxe Edition)`, `[Bonus Track]` or `(Radio Edit)`, is treated as the same song as the plain title. If you like several recordings with that title, the tagged one joins the recording closest to it in length.
+- A single or a compilation track with the same title as an album track is treated as another release of that album track.
+- Two album tracks with the same title count as the same song when their lengths are within five seconds, which is what a reissue of the same recording looks like. An "Intro" on two different albums, or a re-recording on a later album, stays in as a separate song.
 - A tag that names another recording, such as `(Live)`, `- Demo`, `(Acoustic)` or `(Re-Recorded)`, keeps the song separate, even next to an edition word, as in `(Live; 2011 Remaster)`.
 
-Of the versions that collapse, the script keeps an album track over a single, a single over a compilation, and then the earliest release. `--dry-run` lists every collapsed pair.
+Of the versions that collapse, the script keeps an album track over a single, a single over a compilation, and then the earliest release. The result does not depend on the order you liked the songs in. `--dry-run` lists every collapsed pair.
 
 ### Order
 
@@ -129,12 +132,12 @@ A brief Spotify server error is retried up to three times. A rate limit is never
 
 ## Development
 
-The tests run the real script against an in-memory stand-in for Spotify, so they need no account and make no requests to Spotify:
+The tests run the real script against a stand-in for Spotify that lives inside the test process, so they need no account and make no requests to Spotify:
 
 ```bash
 .venv/bin/python -m unittest discover -s tests
 ```
 
-GitHub Actions runs the same command on every push to `main` and on every pull request.
+GitHub Actions runs the same command on every push to `main` and on every pull request, on Python 3.9 and 3.14.
 
 `requirements.txt` pins `spotipy` because the script reaches Spotify's February 2026 endpoints (`POST /me/playlists`, `/playlists/{id}/items`) through spotipy's internal request helpers. The tests check the exact requests the script sends, so run them after changing the pin.

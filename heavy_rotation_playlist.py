@@ -33,7 +33,8 @@ Flags:
   --dry-run   show what would be written; change nothing on Spotify
   --verify    only compare the existing playlist with your likes
   --full      ignore the local cache: rescan your Liked Songs and look the
-              playlist up again (also replaces a playlist deleted in Spotify)
+              playlist up in your library again (finds it after a rename,
+              replaces it after a delete)
   --name/--public  playlist title / visibility
   --tracker   read the bands from another copy of the tracker page
 
@@ -67,13 +68,19 @@ CACHE_VERSION = 2        # raise when the cached fields change, to force one ful
 # re-release of the same recording, so the tag is dropped before titles are compared.
 # The words must stand alone ("edit" is not found inside "Meditation"), and a tag that
 # also names a different recording, such as "(Live; 2011 Remaster)", is left in place.
-SUFFIX = re.compile(r"\s*(?:-\s+([^-]+)|\(([^()]*)\)|\[([^\[\]]*)\])\s*$")
+BRACKET_TAG = re.compile(r"\s*(?:\(([^()]*)\)|\[([^\[\]]*)\])\s*$")
+DASH_TAG = re.compile(r"\s*-\s+([^-]+)$")
 EDITION = re.compile(r"\b(?:remaster\w*|deluxe|bonus\w*|mono|stereo|explicit|edit|edition|"
                      r"(?:single|album|clean) version)\b")
 OTHER_RECORDING = re.compile(r"\b(?:live|demos?|acoustic|instrumental|unplugged|orchestral|"
                              r"remix\w*|re-?record\w*|rehearsal|sessions?)\b")
 SAME_LENGTH_MS = 5000    # two tracks this close in length are taken to be one recording
 ALBUM_TYPE_RANK = {"album": 0, "single": 1, "compilation": 2}
+
+# A band entry in the tracker page, wherever it sits and however it is quoted: an opening
+# bracket, three strings, then the album list. Used to check that none was missed.
+JS_STRING = r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
+BAND_ENTRY = re.compile(r"\[\s*" + (JS_STRING + r"\s*,\s*") * 3 + r"\[")
 
 
 # ---------- helpers ----------
@@ -95,11 +102,15 @@ def base_title(title: str) -> str:
     """Song title with edition/remaster tags removed, normalized for comparison."""
     t = title
     while True:
-        m = SUFFIX.search(t)
-        if not m:
-            break
-        tag = (m.group(1) or m.group(2) or m.group(3) or "").lower()
-        if not EDITION.search(tag) or OTHER_RECORDING.search(tag):
+        # The innermost tag first, so "Part I (Remastered)" loses only "(Remastered)".
+        for pattern in (BRACKET_TAG, DASH_TAG):
+            m = pattern.search(t)
+            tag = " ".join(g for g in m.groups() if g).lower() if m else ""
+            if EDITION.search(tag):
+                break
+        else:
+            break                                    # the title doesn't end in an edition tag
+        if OTHER_RECORDING.search(tag):
             break
         t = t[:m.start()]
     return norm(t)
@@ -145,11 +156,15 @@ def load_bands_from_tracker(path: Path):
             names += json.loads(done.group(1))
         except ValueError:
             fail("the DONE_BANDS list")
+        # Blank the list out (keeping line numbers) so it isn't read again as band entries.
+        text = text[:done.start(1)] + "\n" * done.group(1).count("\n") + text[done.end(1):]
     elif "DONE_BANDS" in text:
         fail("the DONE_BANDS list")
-    for number, line in enumerate(text.splitlines(), 1):
+    lines = [line for line in text.splitlines()]
+    read = 0
+    for number, line in enumerate(lines, 1):
         line = line.strip().rstrip(",")
-        if not line.startswith('["'):
+        if not re.match(r"""\[\s*["']""", line):
             continue
         try:
             name, _note, _tag, albums = json.loads(line)
@@ -158,8 +173,14 @@ def load_bands_from_tracker(path: Path):
         if not isinstance(albums, list):
             fail(f"the band entry on line {number}")
         names.append(name)
+        read += 1
     if not all(isinstance(name, str) for name in names):
         fail("a band name")
+    # Count the entries a second way that doesn't care about layout. A difference means an
+    # entry sits where the line-by-line read can't see it (lines starting with // are comments).
+    found = len(BAND_ENTRY.findall("\n".join(line for line in lines if not line.strip().startswith("//"))))
+    if found != read:
+        fail(f"{abs(found - read)} of the {max(found, read)} band entries")
     bands, seen = [], set()
     for name in names:
         if norm(name) not in seen:
@@ -189,6 +210,22 @@ def slim(t):
     }
 
 
+def load_state():
+    """The local cache. It only holds copies, so a file that is missing, cut off or not
+    in the expected shape counts as empty and is rebuilt from Spotify."""
+    state = load_json(STATE_FILE, {})
+    intact = (isinstance(state, dict) and isinstance(state.get("liked", {}), dict)
+              and isinstance(state.get("playlist", {}), dict))
+    return state if intact else {}
+
+
+def days_since(stamp):
+    try:
+        return (datetime.now(timezone.utc) - datetime.fromisoformat(stamp)).days
+    except (TypeError, ValueError):
+        return FULL_RESCAN_DAYS                  # unreadable: treat the rescan as due
+
+
 def full_scan(sp):
     tracks, offset, total, newest = [], 0, 0, ""
     while True:
@@ -211,8 +248,7 @@ def fetch_liked(sp, cache, force_full):
     tracks = cache.get("tracks") or []
     full_at = cache.get("full_at")
     since = cache.get("newest")
-    stale = (cache.get("version") != CACHE_VERSION or not full_at or
-             (datetime.now(timezone.utc) - datetime.fromisoformat(full_at)).days >= FULL_RESCAN_DAYS)
+    stale = cache.get("version") != CACHE_VERSION or days_since(full_at) >= FULL_RESCAN_DAYS
     if force_full or not tracks or not since or stale:
         return full_scan(sp), "full rescan"
 
@@ -224,11 +260,14 @@ def fetch_liked(sp, cache, force_full):
         if offset == 0 and page["items"]:
             newest = page["items"][0].get("added_at") or since
         for item in page["items"]:
-            if (item.get("added_at") or "") <= since:
+            stamp = item.get("added_at") or ""
+            if stamp < since:
                 caught_up = True
                 break
-            added += 1
             t = item.get("track")
+            if stamp == since and (not usable(t) or t["id"] in known):
+                continue                  # liked in the same second as the newest one seen: old
+            added += 1
             if not usable(t):
                 continue
             if t["id"] in known:
@@ -303,14 +342,24 @@ def resolve_artist_ids(bands, tracks, save=True):
     return ids
 
 
-def same_song(a, b):
-    """Whether two liked tracks with the same base title are versions of one song.
-    An edition tag on either title says they are. Without one the lengths decide: the
-    same recording on a single or a reissue runs the same length, while two songs that
-    only share a title ("Intro" on two albums, a re-recording) do not."""
-    if a["tagged"] or b["tagged"] or not a["ms"] or not b["ms"]:
-        return True
-    return abs(a["ms"] - b["ms"]) <= SAME_LENGTH_MS
+def twin_of(row, kept):
+    """Index of the kept version of this title that `row` duplicates, or None if `row`
+    is a song of its own. A title with an edition tag is always a duplicate, of the
+    version nearest to it in length. Two plain titles are separate songs only when both
+    are album tracks of different length ("Intro" on two albums, a re-recording); a
+    single or compilation track with a plain title is another release of the album track."""
+    if not kept:
+        return None
+
+    def gap(i):
+        a, b = row["ms"], kept[i]["ms"]
+        return abs(a - b) if a and b else 0
+
+    nearest = min(range(len(kept)), key=gap)
+    other = kept[nearest]
+    separate = (row["on_album"] and other["on_album"] and not row["tagged"] and not other["tagged"]
+                and gap(nearest) > SAME_LENGTH_MS)
+    return None if separate else nearest
 
 
 def select_tracks(bands, ids, tracks):
@@ -320,7 +369,7 @@ def select_tracks(bands, ids, tracks):
         for aid in ids.get(name, []):
             pos_by_id.setdefault(aid, pos)
 
-    versions, collapsed = defaultdict(list), []    # (band position, base title) -> songs kept
+    groups = defaultdict(list)                     # (band position, base title) -> liked versions
     for t in tracks:
         positions = [pos_by_id[a["id"]] for a in t["artists"] if a.get("id") in pos_by_id]
         if not positions:
@@ -339,32 +388,48 @@ def select_tracks(bands, ids, tracks):
             "title": t["name"],
             "ms": t.get("duration_ms"),
             "tagged": base != norm(t["name"]),
+            "on_album": album.get("album_type") == "album",
             "rank": (ALBUM_TYPE_RANK.get(album.get("album_type"), 3), album.get("release_date") or ""),
         }
-        kept = versions[(pos, base)]
-        twin = next((i for i, other in enumerate(kept) if same_song(other, row)), None)
-        if twin is None:
-            kept.append(row)
-        else:
-            keep, drop = sorted([kept[twin], row], key=lambda r: r["rank"])
-            kept[twin] = keep
-            collapsed.append((drop, keep))
-    rows = sorted((row for kept in versions.values() for row in kept),
-                  key=lambda r: (r["pos"], r["date"], r["album"], r["disc"], r["track"]))
+        groups[(pos, base)].append(row)
+
+    rows, collapsed = [], []
+    for versions in groups.values():
+        kept = []
+        # Plain titles before tagged ones, best release first, so the outcome does not
+        # depend on the order the songs were liked in.
+        for row in sorted(versions, key=lambda r: (r["tagged"], r["rank"])):
+            twin = twin_of(row, kept)
+            if twin is None:
+                kept.append(row)
+            else:
+                keep, drop = sorted([kept[twin], row], key=lambda r: r["rank"])
+                kept[twin] = keep
+                collapsed.append((drop, keep))
+        rows += kept
+    rows.sort(key=lambda r: (r["pos"], r["date"], r["album"], r["disc"], r["track"]))
     return rows, collapsed
 
 
 # ---------- playlist ----------
 
-def find_playlist(sp, user_id, name):
-    offset = 0
+def find_playlist(sp, user_id, name, remembered=None):
+    """Find the user's own playlist in their library: the remembered one if it is still
+    there (it may have been renamed in Spotify), else the first one with this name."""
+    by_name, offset = None, 0
     while True:
         page = sp.current_user_playlists(limit=50, offset=offset)
         for pl in page["items"]:
-            if pl and pl["name"] == name and pl["owner"]["id"] == user_id:
+            if not pl or pl["owner"]["id"] != user_id:
+                continue
+            if pl["id"] == remembered:
                 return pl["id"]
+            if by_name is None and pl["name"] == name:
+                by_name = pl["id"]
+                if remembered is None:
+                    return by_name
         if not page["next"]:
-            return None
+            return by_name
         offset += 50
 
 
@@ -469,7 +534,7 @@ def run(argv=None):
     if not bands:
         sys.exit(f"No bands found in {tracker}.")
     print(f"Bands: {len(bands)} from {tracker}.")
-    state = load_json(STATE_FILE, {})
+    state = load_state()
     sp = make_client()
     user_id = sp.current_user()["id"]
 
@@ -500,15 +565,19 @@ def run(argv=None):
         return
 
     # Locate the playlist: remembered ID first (1 request), search the library only if
-    # needed. --full skips the remembered ID, which is how a playlist deleted in Spotify
-    # gets replaced: Spotify only removes it from the library, so its ID still answers.
+    # needed. --full always searches the library, which is how a playlist deleted in
+    # Spotify gets replaced: Spotify only removes it from the library, so its ID still
+    # answers and a plain run can't tell that it is gone.
     pl = state.get("playlist") or {}
-    if args.full or pl.get("name") != args.name:
+    if pl.get("name") != args.name:
+        pl = {}
+    remembered = pl.get("id")
+    if args.full:
         pl = {}
     pid = pl.get("id")
     snapshot = snapshot_of(sp, pid) if pid else None
     if snapshot is None:
-        pid = find_playlist(sp, user_id, args.name)
+        pid = find_playlist(sp, user_id, args.name, remembered)
         snapshot = snapshot_of(sp, pid) if pid else None
 
     if args.verify:
@@ -537,6 +606,10 @@ def run(argv=None):
         print(f"Playlist '{args.name}' is already up to date ({len(uris)} tracks). Nothing to change.")
         return
 
+    # Record which playlist is being written before writing it, without a snapshot: if
+    # this run fails part-way, the next one goes to the same playlist and finishes it.
+    state["playlist"] = {"id": pid, "name": args.name}
+    save_json(STATE_FILE, state)
     new_snapshot = write_playlist(sp, pid, uris)
     print(f"Wrote {len(uris)} tracks to playlist '{args.name}'.")
     if not verify(playlist_uris(sp, pid), uris, rows):
@@ -560,8 +633,10 @@ def main():
             sys.exit(f"Spotify rate limit reached for this app. Try again{when}. {rebuilds}")
         sys.exit(f"Spotify returned an error ({e.http_status}): {' '.join(str(e.msg).split())}. {rebuilds}")
     except SpotifyOauthError as e:
-        sys.exit(f"Spotify sign-in failed ({e}). Run ./run.sh --reset to enter your app's "
-                 "Client ID and Secret again.")
+        sys.exit(f"Spotify sign-in failed ({' '.join(str(e).split())}). Run ./run.sh --reset to enter "
+                 "your app's Client ID and Secret again.")
+    except KeyboardInterrupt:
+        sys.exit(f"Stopped. {rebuilds}")
     except requests.RequestException as e:
         sys.exit(f"Couldn't reach Spotify ({type(e).__name__}). Check your connection and run again. "
                  f"{rebuilds}")

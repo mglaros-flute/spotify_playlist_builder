@@ -1,11 +1,13 @@
-"""Tests for heavy_rotation_playlist.py. They run the real script against an in-memory
-fake of Spotify (tests/fake_spotify.py), so they need no account and no network.
+"""Tests for heavy_rotation_playlist.py. They run the real script against a fake Spotify
+that lives inside the test process (tests/fake_spotify.py), so they need no account and
+send nothing to Spotify.
 
 Run them with:  python -m unittest discover -s tests
 """
 
 import contextlib
 import io
+import itertools
 import json
 import os
 import sys
@@ -175,6 +177,66 @@ class Duplicates(ScriptCase):
         self.assertEqual(self.playlist(), [uri("original")])
 
 
+    def test_result_does_not_depend_on_the_order_of_likes(self):
+        # A remaster must pair with the recording it remasters, not with whichever
+        # version of the title happened to be liked first.
+        songs = [
+            ("original", "Anthem", {"album": "Debut", "date": "2001-01-01", "ms": 200_000}),
+            ("rerecorded", "Anthem", {"album": "Debut Revisited", "date": "2020-01-01", "ms": 260_000}),
+            ("remaster", "Anthem - Remastered 2011", {"album": "Debut (Remastered)", "date": "2011-01-01", "ms": 200_000}),
+        ]
+        for order in itertools.permutations(songs):
+            with self.subTest(liked_in_order=[tid for tid, _, _ in order]):
+                self.sp.liked.clear()
+                self.sp.playlists.clear()
+                h.STATE_FILE.unlink(missing_ok=True)
+                self.like_alpha(*order)
+                self.run_script()
+                self.assertEqual(self.playlist(), [uri("original"), uri("rerecorded")])
+
+    def test_dry_run_pairs_a_remaster_with_the_recording_it_belongs_to(self):
+        self.like_alpha(
+            ("original", "Anthem", {"album": "Debut", "date": "2001-01-01", "ms": 200_000}),
+            ("rerecorded", "Anthem", {"album": "Debut Revisited", "date": "2020-01-01", "ms": 260_000}),
+            ("remaster", "Anthem - Remastered", {"album": "Revisited Deluxe", "date": "2022-01-01", "ms": 261_000}),
+        )
+        out = self.run_script("--dry-run")
+        self.assertIn("duplicate: 'Anthem - Remastered' (Revisited Deluxe) -> keeping 'Anthem' (Debut Revisited)", out)
+
+    def test_single_edit_without_a_tag_collapses_onto_the_album_track(self):
+        self.like_alpha(
+            ("single", "Anthem", {"album": "Anthem", "album_type": "single", "date": "2000-11-01", "ms": 238_000}),
+            ("album", "Anthem", {"album": "Debut", "date": "2001-01-01", "ms": 272_000}),
+        )
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("album")])
+
+    def test_tag_after_a_subtitle_leaves_the_subtitle_alone(self):
+        self.like_alpha(
+            ("part1", "The Odyssey - Part I (Remastered)", {"album": "Epic (Remastered)"}),
+            ("part2", "The Odyssey - Part II (Remastered)", {"album": "Epic (Remastered)"}),
+            ("part3", "The Odyssey - Part III [Bonus Track]", {"album": "Epic (Remastered)"}),
+        )
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("part1"), uri("part2"), uri("part3")])
+
+    def test_tagged_subtitle_still_collapses_onto_its_own_original(self):
+        self.like_alpha(
+            ("part1", "The Odyssey - Part I", {"album": "Epic", "date": "1999-01-01"}),
+            ("part1r", "The Odyssey - Part I (Remastered)", {"album": "Epic (Remastered)", "date": "2019-01-01"}),
+        )
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("part1")])
+
+    def test_edition_tag_followed_by_a_year_in_brackets_still_collapses(self):
+        self.like_alpha(
+            ("original", "Anthem", {"album": "Debut", "date": "2001-01-01"}),
+            ("remaster", "Anthem - Remastered (2011)", {"album": "Debut (Remastered)", "date": "2011-01-01"}),
+        )
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("original")])
+
+
 class TrackerPage(ScriptCase):
     """The tracker page is the band list. A part of it that can't be read must stop the
     run, because skipping it would silently drop that band's songs from the playlist."""
@@ -221,6 +283,37 @@ class TrackerPage(ScriptCase):
         self.use_tracker(TRACKER.replace('["Only|2010||o"]]\n ]}]}', '["Only|2010||o"]]]}]}'))
         self.assert_stops("line 6")
 
+    def test_band_entry_that_does_not_start_its_line_stops_the_run(self):
+        # The first two can only be caught by counting entries; the third fails to parse.
+        layouts = {
+            "after other code": (TRACKER.replace('bands:[\n  ["Gamma"', 'bands:[["Gamma"'), "1 of the 2 band entries"),
+            "after a comment": (TRACKER.replace('  ["Gamma"', '  /* next up */ ["Gamma"'), "1 of the 2 band entries"),
+            "two on one line": (TRACKER.replace('["First|2001","Second|2005"]],\n  ["Delta"',
+                                                '["First|2001","Second|2005"]], ["Delta"'), "line 5"),
+        }
+        for layout, (page, message) in layouts.items():
+            with self.subTest(layout=layout):
+                self.assertNotEqual(page, TRACKER)
+                self.use_tracker(page)
+                self.assert_stops(message)
+
+    def test_band_entry_in_single_quotes_stops_the_run(self):
+        self.use_tracker(TRACKER.replace('["Gamma","A note.","now",["First|2001","Second|2005"]]',
+                                         "['Gamma','A note.','now',['First|2001','Second|2005']]"))
+        self.assert_stops("line 5")
+
+    def test_spaces_inside_a_band_entry_are_fine(self):
+        self.use_tracker(TRACKER.replace('["Gamma","A note."', '[ "Gamma" , "A note."'))
+        self.assertEqual(h.load_bands_from_tracker(Path("tracker.html")), ["Alpha", "Beta", "Gamma", "Delta"])
+
+    def test_commented_out_band_is_left_out_without_complaint(self):
+        self.use_tracker(TRACKER.replace('  ["Delta",', '  // ["Omega","Dropped for now.","",["Last|2020"]],\n  ["Delta",'))
+        self.assertEqual(h.load_bands_from_tracker(Path("tracker.html")), ["Alpha", "Beta", "Gamma", "Delta"])
+
+    def test_finished_bands_list_in_an_unknown_form_stops_the_run(self):
+        self.use_tracker(TRACKER.replace("const DONE_BANDS=", "let DONE_BANDS ="))
+        self.assert_stops("DONE_BANDS")
+
     def test_finished_bands_list_that_cannot_be_read_stops_the_run(self):
         self.use_tracker(TRACKER.replace('["Alpha","Beta"]', "['Alpha','Beta']"))
         self.assert_stops("DONE_BANDS")
@@ -262,6 +355,25 @@ class SavedArtistIds(ScriptCase):
         self.sp.like(track("a2", "Closer", "A", "Alpha", number=2))
         self.run_script()
         self.assertEqual(self.playlist(), [uri("a1"), uri("a2")])
+
+
+    def test_cache_file_with_the_wrong_shape_is_rebuilt_not_fatal(self):
+        self.sp.like(track("a1", "Opener", "A", "Alpha"))
+        h.STATE_FILE.write_text("[]", encoding="utf-8")
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("a1")])
+
+    def test_interrupted_save_keeps_the_previous_file(self):
+        h.save_json(h.ID_FILE, {"Gamma": "PINNED-BY-HAND"})
+        write_text = Path.write_text
+
+        def cut_off(path, data, **options):
+            write_text(path, data[:len(data) // 2], **options)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(Path, "write_text", cut_off), self.assertRaises(KeyboardInterrupt):
+            h.save_json(h.ID_FILE, {"Gamma": "PINNED-BY-HAND", "Delta": "D"})
+        self.assertEqual(json.loads(h.ID_FILE.read_text(encoding="utf-8")), {"Gamma": "PINNED-BY-HAND"})
 
 
 class LikedSongsCache(ScriptCase):
@@ -328,6 +440,20 @@ class LikedSongsCache(ScriptCase):
         self.run_script()
         self.assertIn(uri("twin"), self.playlist())
 
+    def test_same_second_like_is_found_wherever_spotify_sorts_it(self):
+        newest = self.sp.liked[0]["added_at"]
+        self.sp.liked.insert(1, {"added_at": newest, "track": track("twin", "Same Second", "A", "Alpha", number=500)})
+        out = self.run_script()
+        self.assertIn("incremental (+1 new)", out)
+        self.assertIn(uri("twin"), self.playlist())
+
+    def test_same_second_like_together_with_an_unlike_is_caught(self):
+        # One like and one unlike leave the total unchanged, so the total alone can't tell.
+        self.sp.like(track("twin", "Same Second", "A", "Alpha", number=500), at=self.sp.liked[0]["added_at"])
+        self.sp.unlike("a050")
+        self.run_script()
+        self.assertEqual(self.playlist(), self.liked_uris())
+
     def test_local_files_and_missing_tracks_are_skipped(self):
         self.sp.like({**track("local", "My Rip", "A", "Alpha"), "is_local": True}, None)
         self.run_script()
@@ -339,6 +465,10 @@ class LikedSongsCache(ScriptCase):
 
     def test_cache_older_than_a_week_is_rescanned(self):
         self.edit_cache(full_at="2020-01-01T00:00:00+00:00")
+        self.assertIn("full rescan", self.run_script())
+
+    def test_cache_with_an_unreadable_rescan_date_is_rescanned(self):
+        self.edit_cache(full_at="yesterday")
         self.assertIn("full rescan", self.run_script())
 
     def test_cache_written_by_an_older_version_is_rescanned(self):
@@ -417,6 +547,9 @@ class ErrorMessages(unittest.TestCase):
     def test_sign_in_failure_points_to_reset(self):
         self.assertIn("--reset", self.message_for(SpotifyOauthError("invalid_client")))
 
+    def test_ctrl_c_is_one_line_too(self):
+        self.assertIn("Stopped", self.message_for(KeyboardInterrupt()))
+
     def test_network_failure_is_named(self):
         self.assertIn("Couldn't reach Spotify", self.message_for(requests.ConnectionError("no route")))
 
@@ -473,6 +606,13 @@ class Retries(LocalServerCase):
         client, seen = self.serve_statuses(502, 503, 200)
         self.assertEqual(client.current_user(), {"id": "me"})
         self.assertEqual(len(seen), 3)
+
+    def test_each_kind_of_server_error_is_retried(self):
+        for status in (500, 502, 503, 504):
+            with self.subTest(status=status):
+                client, seen = self.serve_statuses(status, 200)
+                self.assertEqual(client.current_user(), {"id": "me"})
+                self.assertEqual(len(seen), 2)
 
     def test_lasting_server_error_gives_up_after_three_retries(self):
         client, seen = self.serve_statuses(502)
@@ -678,6 +818,12 @@ class VerifyMode(ScriptCase):
         self.assertEqual(code, 1)
         self.assertIn("Alpha - Encore", out)
 
+    def test_verify_does_not_save_newly_learned_artist_ids(self):
+        before = h.ID_FILE.read_text(encoding="utf-8")
+        self.sp.like(track("g1", "Ours", "G", "Gamma"))
+        self.verify()
+        self.assertEqual(h.ID_FILE.read_text(encoding="utf-8"), before)
+
     def test_no_playlist_to_verify(self):
         self.sp.delete_playlist(self.pid)
         h.STATE_FILE.unlink()
@@ -745,6 +891,26 @@ class FindingThePlaylist(ScriptCase):
         (new,) = self.sp.library()
         self.assertNotEqual(new, old)
         self.assertEqual(self.playlist(), [uri("a1")])
+
+    def test_replacement_that_fails_part_way_is_finished_by_the_next_run(self):
+        self.run_script()
+        (old,) = self.sp.library()
+        self.sp.delete_playlist(old)
+        self.sp.fail_next["PUT"] = spotipy.SpotifyException(429, -1, "rate limit")
+        with self.assertRaises(spotipy.SpotifyException):
+            self.run_script("--full")                    # new playlist created, then the write failed
+        self.assertEqual(self.playlist(), [])
+        self.run_script()                                # a plain run must not go back to the deleted one
+        self.assertEqual(self.playlist(), [uri("a1")])
+
+    def test_playlist_renamed_in_spotify_is_kept_by_a_full_run(self):
+        self.run_script()
+        (pid,) = self.sp.library()
+        self.sp.playlists[pid]["name"] = "Renamed In The App"
+        self.sp.like(track("a2", "Closer", "A", "Alpha", number=2))
+        self.run_script("--full")
+        self.assertEqual(list(self.sp.library()), [pid])
+        self.assertEqual(self.playlist(), [uri("a1"), uri("a2")])
 
 
 

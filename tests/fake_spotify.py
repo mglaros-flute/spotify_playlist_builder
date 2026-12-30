@@ -1,4 +1,5 @@
-"""An in-memory stand-in for the parts of the Spotify Web API the script uses.
+"""A stand-in for the parts of the Spotify Web API the script uses. It keeps its data
+in plain Python objects inside the test process.
 
 It follows Spotify's documented behaviour: Liked Songs come back newest first, at most
 50 per page, each with the time it was liked; a playlist write takes at most 100 songs;
