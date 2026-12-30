@@ -252,10 +252,12 @@ def resolve_artist_ids(bands, tracks, save=True):
     if not isinstance(saved, dict):
         sys.exit(f"{ID_FILE} must map band names to Spotify artist IDs. Nothing was changed.")
     candidates = defaultdict(lambda: defaultdict(int))   # norm(name) -> {artist_id: liked count}
+    liked = defaultdict(int)                             # artist_id -> liked count
     for t in tracks:
         for a in t["artists"]:
             if a.get("id"):
                 candidates[norm(a["name"])][a["id"]] += 1
+                liked[a["id"]] += 1
 
     ids, changed = {}, False
     for name in bands:
@@ -264,10 +266,19 @@ def resolve_artist_ids(bands, tracks, save=True):
         if aid and not (isinstance(aid, list) and all(isinstance(i, str) for i in aid)):
             sys.exit(f'{ID_FILE}: "{name}" must be one Spotify artist ID or a list of them. '
                      f"Nothing was changed.")
-        if not aid:
-            found = candidates.get(norm(name), {})
-            if not found:
-                continue                                     # no likes yet; learned on a later run
+        found = candidates.get(norm(name), {})
+        if aid:
+            # The saved ID was learned by name once. If another artist with that name has
+            # since collected more likes, the first guess may have been the wrong band.
+            other = max((i for i in found if i not in aid), key=found.get, default=None)
+            mine = sum(liked[i] for i in aid)
+            if other and found[other] > mine:
+                print(f"Warning: you like more songs by another Spotify artist named '{name}' "
+                      f"({other}, {found[other]} liked) than by the saved one ({mine} liked). "
+                      f"If {other} is the band you mean, set it in {ID_FILE}.")
+        elif not found:
+            continue                                         # no likes yet; learned on a later run
+        else:
             best = max(found, key=found.get)
             aid = [best]
             if len(found) > 1:
@@ -438,7 +449,8 @@ def run(argv=None):
     ap.add_argument("--public", action="store_true", help="make a newly created playlist public")
     ap.add_argument("--dry-run", action="store_true", help="show what would be written; change nothing")
     ap.add_argument("--verify", action="store_true", help="only check the existing playlist; change nothing")
-    ap.add_argument("--full", action="store_true", help="force a full rescan of your Liked Songs")
+    ap.add_argument("--full", action="store_true",
+                    help="ignore the local cache: rescan your Liked Songs and look the playlist up again")
     args = ap.parse_args(argv)
     read_only = args.dry_run or args.verify
 
@@ -480,9 +492,13 @@ def run(argv=None):
             print(f"  {r['artist']} - {r['title']} ({r['album']}, {r['date'][:4]})")
         return
 
-    # Locate the playlist: remembered ID first (1 request), search only if needed.
+    # Locate the playlist: remembered ID first (1 request), search the library only if
+    # needed. --full skips the remembered ID, which is how a playlist deleted in Spotify
+    # gets replaced: Spotify only removes it from the library, so its ID still answers.
     pl = state.get("playlist") or {}
-    pid = pl.get("id") if pl.get("name") == args.name else None
+    if args.full or pl.get("name") != args.name:
+        pl = {}
+    pid = pl.get("id")
     snapshot = snapshot_of(sp, pid) if pid else None
     if snapshot is None:
         pid = find_playlist(sp, user_id, args.name)

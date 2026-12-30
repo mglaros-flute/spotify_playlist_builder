@@ -28,7 +28,7 @@ def track(tid, title, artist="A1", artist_name="Alpha", album="Album", date="200
 class FakeSpotify:
     def __init__(self):
         self.liked = []        # saved items, newest first
-        self.playlists = {}    # id -> {"name", "uris", "snapshot_id", "in_library"}
+        self.playlists = {}    # id -> {"name", "owner", "public", "uris", "snapshot_id", "in_library"}
         self.calls = []        # (method, path) of every request, in order
         self.fail_next = {}    # method -> error to raise on the next request of that kind
         self.refuses = set()   # song URIs Spotify silently leaves out of a playlist
@@ -48,6 +48,14 @@ class FakeSpotify:
 
     def unlike(self, tid):
         self.liked = [i for i in self.liked if (i["track"] or {}).get("id") != tid]
+
+    def add_playlist(self, name, uris=(), owner=USER, public=False):
+        """A playlist that is already in the user's library; returns its ID."""
+        pid = f"playlist{len(self.playlists) + 1}"
+        self.playlists[pid] = {"name": name, "owner": owner, "public": public,
+                               "uris": list(uris), "in_library": True}
+        self._touch(self.playlists[pid])
+        return pid
 
     def edit_playlist(self, pid, uris):
         self.playlists[pid]["uris"] = list(uris)
@@ -77,7 +85,7 @@ class FakeSpotify:
 
     def current_user_playlists(self, limit=50, offset=0):
         self.calls.append(("GET", "me/playlists"))
-        mine = [{"id": pid, "name": p["name"], "owner": {"id": USER}} for pid, p in self.library().items()]
+        mine = [{"id": pid, "name": p["name"], "owner": {"id": p["owner"]}} for pid, p in self.library().items()]
         return self._page(mine, limit, offset)
 
     def _get(self, path, limit=100, offset=0, **params):
@@ -100,11 +108,7 @@ class FakeSpotify:
     def _post(self, path, payload=None, **params):
         self._request("POST", path)
         if path == "me/playlists":
-            pid = f"playlist{len(self.playlists) + 1}"
-            self.playlists[pid] = {"name": payload["name"], "public": payload["public"],
-                                   "uris": [], "in_library": True}
-            self._touch(self.playlists[pid])
-            return {"id": pid}
+            return {"id": self.add_playlist(payload["name"], public=payload["public"])}
         pl = self.playlists[path.split("/")[1]]
         assert len(payload["uris"]) <= 100, "Spotify accepts at most 100 songs per request"
         pl["uris"] += [u for u in payload["uris"] if u not in self.refuses]

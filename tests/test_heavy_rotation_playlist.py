@@ -498,6 +498,175 @@ class ArtistMatching(ScriptCase):
         self.run_script()
         self.assertEqual(self.playlist(), [uri("g1"), uri("g2")])
 
+    def saved_ids(self):
+        return json.loads(h.ID_FILE.read_text(encoding="utf-8"))
+
+    def test_id_is_learned_from_the_first_like_and_then_kept(self):
+        self.sp.like(track("g1", "Ours", "G", "Gamma"))
+        self.run_script()
+        self.assertEqual(self.saved_ids(), {"Gamma": "G"})
+        self.sp.like(track("o1", "Theirs", "OTHER", "Gamma"))
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("g1")])
+        self.assertEqual(self.saved_ids(), {"Gamma": "G"})
+
+    def test_name_match_ignores_case_accents_and_punctuation(self):
+        Path("tracker.html").write_text(TRACKER.replace('"Delta"', '"Mgła & Sons"'), encoding="utf-8")
+        self.sp.like(track("m1", "Song", "M", "MGLA and sons!"))
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("m1")])
+
+    def test_two_artists_with_one_name_warns_and_takes_the_one_liked_most(self):
+        self.sp.like(track("g1", "Ours 1", "G", "Gamma", number=1), track("g2", "Ours 2", "G", "Gamma", number=2),
+                     track("o1", "Theirs", "OTHER", "Gamma"))
+        out = self.run_script()
+        self.assertIn("several Spotify artists are named 'Gamma'", out)
+        self.assertEqual(self.playlist(), [uri("g1"), uri("g2")])
+        self.assertEqual(self.saved_ids(), {"Gamma": "G"})
+
+    def test_warns_when_the_saved_id_is_outnumbered_by_a_namesake(self):
+        h.save_json(h.ID_FILE, {"Gamma": "FIRST-GUESS"})
+        self.sp.like(track("f1", "Stray like", "FIRST-GUESS", "Gamma"),
+                     track("r1", "Real 1", "REAL", "Gamma", number=1), track("r2", "Real 2", "REAL", "Gamma", number=2))
+        out = self.run_script()
+        self.assertIn("another Spotify artist named 'Gamma' (REAL, 2 liked)", out)
+        self.assertEqual(self.playlist(), [uri("f1")])           # it warns; the choice stays with the file
+        self.assertEqual(self.saved_ids(), {"Gamma": "FIRST-GUESS"})
+
+    def test_no_warning_while_the_saved_id_has_the_most_likes(self):
+        h.save_json(h.ID_FILE, {"Gamma": ["G", "G-old"]})
+        self.sp.like(track("g1", "Ours 1", "G", "Gamma", number=1), track("g2", "Ours 2", "G-old", "Gamma", number=2),
+                     track("o1", "Theirs", "OTHER", "Gamma"))
+        self.assertNotIn("Warning", self.run_script())
+
+    def test_song_that_credits_a_tracker_band_second_is_included(self):
+        collab = track("c1", "Collab", "X", "Someone Else")
+        collab["artists"].append({"id": "G", "name": "Gamma"})
+        self.sp.like(collab)
+        self.run_script()
+        self.assertEqual(self.playlist(), [uri("c1")])
+
+    def test_bands_without_liked_songs_are_listed(self):
+        self.sp.like(track("a1", "Opener", "A", "Alpha"))
+        out = self.run_script()
+        self.assertIn("No liked songs yet from 3 bands", out)
+        self.assertIn("Beta, Gamma, Delta", out)
+
+
+class VerifyMode(ScriptCase):
+    """--verify compares the playlist with the likes and changes nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.sp.like(track("a1", "Opener", "A", "Alpha", number=1), track("a2", "Closer", "A", "Alpha", number=2))
+        self.run_script()
+        (self.pid,) = self.sp.library()
+        self.sp.calls.clear()
+
+    def verify(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as stop:
+            h.run(["--tracker", "tracker.html", "--verify"])
+        self.assertEqual(self.sp.writes, [])
+        return stop.exception.code, out.getvalue()
+
+    def test_matching_playlist_passes(self):
+        code, out = self.verify()
+        self.assertEqual(code, 0)
+        self.assertIn("Verify: OK", out)
+
+    def test_missing_and_unexpected_songs_are_listed(self):
+        self.sp.edit_playlist(self.pid, [uri("a1"), uri("stranger")])
+        code, out = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn("1 missing", out)
+        self.assertIn("Alpha - Closer", out)
+        self.assertIn("1 not expected", out)
+        self.assertIn(uri("stranger"), out)
+        self.assertEqual(self.playlist(), [uri("a1"), uri("stranger")])      # reported, not repaired
+
+    def test_wrong_order_is_reported(self):
+        self.sp.edit_playlist(self.pid, [uri("a2"), uri("a1")])
+        code, out = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn("order differs", out)
+
+    def test_new_like_shows_as_missing_until_the_next_refresh(self):
+        self.sp.like(track("a3", "Encore", "A", "Alpha", number=3))
+        code, out = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn("Alpha - Encore", out)
+
+    def test_no_playlist_to_verify(self):
+        self.sp.delete_playlist(self.pid)
+        h.STATE_FILE.unlink()
+        code, _ = self.verify()
+        self.assertIn("No playlist named", code)
+
+
+class FindingThePlaylist(ScriptCase):
+    """Which playlist gets written: the remembered one, one found by name, or a new one."""
+
+    def setUp(self):
+        super().setUp()
+        self.sp.like(track("a1", "Opener", "A", "Alpha"))
+
+    def names(self):
+        return sorted(p["name"] for p in self.sp.library().values())
+
+    def test_new_playlist_is_private_unless_public_is_asked_for(self):
+        self.run_script()
+        self.run_script("--name", "Shared Mix", "--public")
+        public = {p["name"]: p["public"] for p in self.sp.library().values()}
+        self.assertEqual(public, {PLAYLIST: False, "Shared Mix": True})
+
+    def test_existing_playlist_with_that_name_is_reused(self):
+        pid = self.sp.add_playlist(PLAYLIST, [uri("old")])
+        self.run_script()
+        self.assertEqual(list(self.sp.library()), [pid])
+        self.assertEqual(self.playlist(), [uri("a1")])
+
+    def test_existing_playlist_that_is_already_right_is_left_alone(self):
+        self.sp.add_playlist(PLAYLIST, [uri("a1")])
+        self.run_script()
+        self.assertEqual(self.sp.writes, [])
+        self.sp.calls.clear()
+        self.run_script()                                        # and it is remembered from now on
+        self.assertLessEqual(len(self.sp.calls), 3)
+
+    def test_playlist_past_the_first_page_of_the_library_is_found(self):
+        for n in range(60):
+            self.sp.add_playlist(f"Other {n}")
+        pid = self.sp.add_playlist(PLAYLIST)
+        self.run_script()
+        self.assertEqual(len(self.sp.library()), 61)
+        self.assertEqual(self.sp.playlists[pid]["uris"], [uri("a1")])
+
+    def test_same_name_owned_by_someone_else_is_not_touched(self):
+        theirs = self.sp.add_playlist(PLAYLIST, [uri("theirs")], owner="a-friend")
+        self.run_script()
+        self.assertEqual(self.sp.playlists[theirs]["uris"], [uri("theirs")])
+        self.assertEqual(self.names(), [PLAYLIST, PLAYLIST])
+
+    def test_name_flag_keeps_a_second_playlist(self):
+        self.run_script()
+        self.run_script("--name", "Road Trip")
+        self.assertEqual(self.names(), [PLAYLIST, "Road Trip"])
+        self.sp.calls.clear()
+        self.run_script()                                        # back to the first: unchanged, so no rewrite
+        self.assertEqual(self.sp.writes, [])
+
+    def test_playlist_deleted_in_spotify_is_replaced_by_a_full_run(self):
+        self.run_script()
+        (old,) = self.sp.library()
+        self.sp.delete_playlist(old)
+        self.run_script("--full")
+        (new,) = self.sp.library()
+        self.assertNotEqual(new, old)
+        self.assertEqual(self.playlist(), [uri("a1")])
+
+
+
 
 if __name__ == "__main__":
     unittest.main()
