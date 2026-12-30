@@ -5,6 +5,7 @@ stand-in for python3, so they need no account, install nothing and send nothing 
 Run them with:  python -m unittest discover -s tests
 """
 
+import ast
 import contextlib
 import errno
 import io
@@ -23,6 +24,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs
 
 import requests
 import spotipy
@@ -614,6 +616,16 @@ class FirstSignIn(unittest.TestCase):
         self.assertIn("another program", str(stop.exception))
 
 
+class PublicInterfacesOnly(unittest.TestCase):
+    def test_script_calls_nothing_private_on_spotipy_or_any_other_object(self):
+        # A name that starts with an underscore is internal to its library: it carries
+        # no promise to keep working in the next release.
+        tree = ast.parse((ROOT / "heavy_rotation_playlist.py").read_text(encoding="utf-8"))
+        private = sorted({node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+                          and node.attr.startswith("_") and not node.attr.startswith("__")})
+        self.assertEqual(private, [])
+
+
 class LocalServerCase(unittest.TestCase):
     """Points the real spotipy client, with the script's HTTP session, at a local server."""
 
@@ -693,25 +705,32 @@ class Retries(LocalServerCase):
         # Repeating a POST that Spotify did act on would add the same songs again.
         client, seen = self.serve_statuses(502)
         with self.assertRaises(spotipy.SpotifyException):
-            client._post("playlists/p1/items", payload={"uris": ["spotify:track:a"]})
+            client.playlist_add_items("p1", [uri("a")])
         self.assertEqual([r["method"] for r in seen], ["POST"])
 
 
 class WireFormat(LocalServerCase):
-    """The requests the script sends, checked against the endpoints Spotify documents
-    since February 2026. The script builds them with spotipy's internal helpers, so
-    this is what catches a spotipy upgrade that changes those helpers."""
+    """The exact requests that spotipy's public methods send for the script, checked
+    against the endpoints Spotify documents since February 2026. A spotipy upgrade
+    that changes one of these requests fails here, and the failure shows the change."""
+
+    def split(self, request):
+        """A request's path and its query parameters."""
+        path, _, query = request["path"].partition("?")
+        return path, {name: values[0] for name, values in parse_qs(query).items()}
 
     def test_playlist_write_replaces_then_appends_in_hundreds(self):
-        client, seen = self.serve(lambda request: (200, {"snapshot_id": f"s{len(request['body']['uris'])}"}))
+        replies = itertools.count(1)
+        client, seen = self.serve(lambda request: (200, {"snapshot_id": f"s{next(replies)}"}))
         uris = [uri(f"t{n}") for n in range(250)]
         snapshot = h.write_playlist(client, "p1", uris)
         self.assertEqual(seen, [
             {"method": "PUT", "path": "/v1/playlists/p1/items", "body": {"uris": uris[:100]}},
-            {"method": "POST", "path": "/v1/playlists/p1/items", "body": {"uris": uris[100:200]}},
-            {"method": "POST", "path": "/v1/playlists/p1/items", "body": {"uris": uris[200:]}},
+            # spotipy's playlist_add_items sends the songs as a plain list.
+            {"method": "POST", "path": "/v1/playlists/p1/items", "body": uris[100:200]},
+            {"method": "POST", "path": "/v1/playlists/p1/items", "body": uris[200:]},
         ])
-        self.assertEqual(snapshot, "s50")                # the snapshot of the last write
+        self.assertEqual(snapshot, "s3")                 # the snapshot of the last write
 
     def test_playlist_is_read_back_page_by_page_in_either_item_format(self):
         pages = {"0": [{"item": {"uri": uri("a")}}, {"track": {"uri": uri("b")}}], "100": [{"item": {"uri": uri("c")}}]}
@@ -723,12 +742,16 @@ class WireFormat(LocalServerCase):
         client, seen = self.serve(respond)
         self.assertEqual(h.playlist_uris(client, "p1"), [uri("a"), uri("b"), uri("c")])
         self.assertEqual([r["method"] for r in seen], ["GET", "GET"])
-        self.assertTrue(all(r["path"].startswith("/v1/playlists/p1/items?") and "limit=100" in r["path"] for r in seen))
+        self.assertEqual([self.split(r) for r in seen], [
+            ("/v1/playlists/p1/items", {"limit": "100", "offset": "0", "additional_types": "track"}),
+            ("/v1/playlists/p1/items", {"limit": "100", "offset": "100", "additional_types": "track"}),
+        ])
 
     def test_snapshot_lookup_asks_for_one_field_and_treats_404_as_gone(self):
         client, seen = self.serve(lambda request: (200, {"snapshot_id": "s1"}))
         self.assertEqual(h.snapshot_of(client, "p1"), "s1")
-        self.assertEqual(seen[0]["path"], "/v1/playlists/p1?fields=snapshot_id")
+        self.assertEqual(self.split(seen[0]),
+                         ("/v1/playlists/p1", {"fields": "snapshot_id", "additional_types": "track"}))
         client, _ = self.serve(lambda request: (404, {"error": {"status": 404, "message": "Not found"}}))
         self.assertIsNone(h.snapshot_of(client, "gone"))
 
@@ -759,8 +782,9 @@ class WireFormat(LocalServerCase):
         with mock.patch.object(h, "make_client", return_value=client), contextlib.redirect_stdout(io.StringIO()):
             h.run(["--tracker", "tracker.html"])
         created = next(r for r in seen if r["method"] == "POST" and r["path"] == "/v1/me/playlists")
-        self.assertEqual(created["body"]["name"], PLAYLIST)
-        self.assertIs(created["body"]["public"], False)
+        description = created["body"].pop("description")
+        self.assertIn("Liked songs", description)
+        self.assertEqual(created["body"], {"name": PLAYLIST, "public": False, "collaborative": False})
         self.assertIn({"method": "PUT", "path": "/v1/playlists/new/items", "body": {"uris": [uri("a1")]}}, seen)
 
 

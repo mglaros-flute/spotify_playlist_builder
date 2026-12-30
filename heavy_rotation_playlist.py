@@ -439,7 +439,7 @@ def snapshot_of(sp, pid):
     """The playlist's current snapshot ID (changes whenever the playlist is edited),
     or None if the playlist no longer exists."""
     try:
-        return sp._get(f"playlists/{pid}", fields="snapshot_id")["snapshot_id"]
+        return sp.playlist(pid, fields="snapshot_id")["snapshot_id"]
     except spotipy.SpotifyException as e:
         if e.http_status == 404:
             return None
@@ -447,10 +447,11 @@ def snapshot_of(sp, pid):
 
 
 def playlist_uris(sp, pid):
-    """Read back every track URI in a playlist, in order (GET /playlists/{id}/items)."""
+    """Read back every track URI in a playlist, in order (GET /playlists/{id}/items).
+    Tracks only, which is also what Spotify returns when no item type is named."""
     uris, offset = [], 0
     while True:
-        page = sp._get(f"playlists/{pid}/items", limit=100, offset=offset)
+        page = sp.playlist_items(pid, limit=100, offset=offset, additional_types=("track",))
         for it in page["items"]:
             track = it.get("item") or it.get("track") or {}
             uris.append(track.get("uri"))
@@ -464,9 +465,9 @@ def write_playlist(sp, pid, uris):
     Spotify's February 2026 Web API change moved /playlists/{id}/tracks to /items.
     PUT replaces everything with the first 100 (so unliked songs drop out),
     then the rest are appended in batches of 100."""
-    resp = sp._put(f"playlists/{pid}/items", payload={"uris": uris[:100]})
+    resp = sp.playlist_replace_items(pid, uris[:100])
     for i in range(100, len(uris), 100):
-        resp = sp._post(f"playlists/{pid}/items", payload={"uris": uris[i:i + 100]})
+        resp = sp.playlist_add_items(pid, uris[i:i + 100])
     return (resp or {}).get("snapshot_id")
 
 
@@ -595,11 +596,9 @@ def run(argv=None):
         sys.exit("No matching liked songs found. Check the tracker page and artist_ids.json.")
 
     if pid is None:
-        pid = sp._post("me/playlists", payload={
-            "name": args.name,
-            "public": args.public,
-            "description": "Liked songs from my metal discography deep dive, in queue order.",
-        })["id"]
+        pid = sp.current_user_playlist_create(
+            args.name, public=args.public,
+            description="Liked songs from my metal discography deep dive, in queue order.")["id"]
         print(f"Created playlist '{args.name}'.")
     elif snapshot == pl.get("snapshot_id") and uris == pl.get("uris"):
         # Nobody edited the playlist since our last write, and the songs are the same.

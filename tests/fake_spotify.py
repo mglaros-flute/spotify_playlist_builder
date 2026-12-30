@@ -89,33 +89,40 @@ class FakeSpotify:
         mine = [{"id": pid, "name": p["name"], "owner": {"id": p["owner"]}} for pid, p in self.library().items()]
         return self._page(mine, limit, offset)
 
-    def _get(self, path, limit=100, offset=0, **params):
-        self.calls.append(("GET", path))
-        pid, _, rest = path[len("playlists/"):].partition("/")
-        if pid not in self.playlists:
-            raise spotipy.SpotifyException(404, -1, "Not found")
-        pl = self.playlists[pid]
-        if rest == "items":
-            return self._page([{"item": {"uri": u}} for u in pl["uris"]], limit, offset)
-        return {"snapshot_id": pl["snapshot_id"]}
+    def playlist(self, playlist_id, fields=None):
+        self.calls.append(("GET", f"playlists/{playlist_id}"))
+        assert fields == "snapshot_id", "the script only ever needs the snapshot ID"
+        return {"snapshot_id": self._existing(playlist_id)["snapshot_id"]}
 
-    def _put(self, path, payload=None, **params):
-        self._request("PUT", path)
-        pl = self.playlists[path.split("/")[1]]
-        assert len(payload["uris"]) <= 100, "Spotify accepts at most 100 songs per request"
-        pl["uris"] = [u for u in payload["uris"] if u not in self.refuses]
+    def playlist_items(self, playlist_id, limit=100, offset=0, additional_types=("track", "episode")):
+        self.calls.append(("GET", f"playlists/{playlist_id}/items"))
+        assert limit <= 100, "Spotify returns at most 100 playlist items per request"
+        return self._page([{"item": {"uri": u}} for u in self._existing(playlist_id)["uris"]], limit, offset)
+
+    def playlist_replace_items(self, playlist_id, items):
+        self._request("PUT", f"playlists/{playlist_id}/items")
+        assert len(items) <= 100, "Spotify accepts at most 100 songs per request"
+        pl = self.playlists[playlist_id]
+        pl["uris"] = [u for u in items if u not in self.refuses]
         return self._touch(pl)
 
-    def _post(self, path, payload=None, **params):
-        self._request("POST", path)
-        if path == "me/playlists":
-            return {"id": self.add_playlist(payload["name"], public=payload["public"])}
-        pl = self.playlists[path.split("/")[1]]
-        assert len(payload["uris"]) <= 100, "Spotify accepts at most 100 songs per request"
-        pl["uris"] += [u for u in payload["uris"] if u not in self.refuses]
+    def playlist_add_items(self, playlist_id, items):
+        self._request("POST", f"playlists/{playlist_id}/items")
+        assert len(items) <= 100, "Spotify accepts at most 100 songs per request"
+        pl = self.playlists[playlist_id]
+        pl["uris"] += [u for u in items if u not in self.refuses]
         return self._touch(pl)
+
+    def current_user_playlist_create(self, name, public=True, description=""):
+        self._request("POST", "me/playlists")
+        return {"id": self.add_playlist(name, public=public)}
 
     # ----- helpers -----
+
+    def _existing(self, pid):
+        if pid not in self.playlists:
+            raise spotipy.SpotifyException(404, -1, "Not found")
+        return self.playlists[pid]
 
     def _request(self, method, path):
         self.calls.append((method, path))
