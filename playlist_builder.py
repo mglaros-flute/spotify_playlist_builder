@@ -148,10 +148,13 @@ def load_artist_list(path: Path):
     except UnicodeDecodeError:
         sys.exit(f"{path} can't be read as text. Save it as UTF-8 and run again. Nothing was changed.")
     settings, artists, links, seen = {}, [], {}, set()
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(text.split("\n"), 1):     # as the page splits it: at line feeds only
         line = line.strip()
         if not line or line.startswith("#"):
             continue
+        if line.startswith(("<<<<<<<", "=======", ">>>>>>>")):
+            sys.exit(f"{path}, line {number}: this is a mark git leaves where it could not combine two versions "
+                     f"of the file. Keep the lines you want, delete the marks, and run again. Nothing was changed.")
         setting = SETTING.fullmatch(line)
         if setting:
             key = setting.group(1).lower()
@@ -692,11 +695,13 @@ def commit_lists():
     files = [str(path) for path in PUBLISHED_FILES]
     present = [name for name in files if Path(name).exists()]
     gone = [name for name in files if name not in present]
-    if present:
-        git("add", "--", *present)
-    if gone:
-        git("rm", "--cached", "--quiet", "--ignore-unmatch", "--", *gone)
-    changed = git("diff", "--cached", "--name-only", "--", *files).stdout.split()
+    steps = ([["add", "--", *present]] if present else []) + (
+        [["rm", "--cached", "--quiet", "--ignore-unmatch", "--", *gone]] if gone else [])
+    for step in steps:
+        done = git(*step)
+        if done.returncode:
+            sys.exit(f"git could not save the lists ({reason(done)}). Nothing was published.")
+    changed = git("diff", "--cached", "--name-only", "-z", "--", *files).stdout.split("\0")[:-1]
     if not changed:
         return
     done = git("commit", "-m", "Update the artist and album lists", "--", *changed)
@@ -707,7 +712,8 @@ def commit_lists():
 def fetch_published():
     """Before a published run: keep this computer's edits to the lists in a commit, then
     bring in what GitHub has, so that two computers publishing in turn hold the same lists."""
-    if git("rev-parse", "--is-inside-work-tree").returncode:
+    top = git("rev-parse", "--show-prefix")          # empty at the top folder of a Git copy
+    if top.returncode or top.stdout.strip():
         sys.exit("--publish sends the lists to your copy of this project on GitHub, and this folder is not "
                  "a Git copy of one. See \"Get your own copy\" in README.md.")
     if git("rev-parse", "--abbrev-ref", "@{upstream}").returncode:
@@ -723,6 +729,11 @@ def fetch_published():
                      "then publish again. Nothing was changed on Spotify or on GitHub.")
         sys.exit(f"Could not get the latest lists from GitHub ({reason(done)}). "
                  f"Nothing was changed on Spotify or on GitHub.")
+    unsettled = git("diff", "--name-only", "--diff-filter=U").stdout.split()
+    if unsettled:
+        sys.exit(f"GitHub's changes were brought in, but your unsaved changes to {', '.join(unsettled)} could "
+                 f"not be put back on top of them. git kept them: see \"git stash list\". Settle the lines git "
+                 f"marks in those files, then publish again. Nothing was changed on Spotify or on GitHub.")
 
 
 def publish():

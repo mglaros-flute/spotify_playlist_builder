@@ -17,11 +17,14 @@ albums that have appeared on MusicBrainz since are added to the blocks that exis
 
 The file is the person's to edit, so this module only ever adds to it: a block for an
 artist that has none, or lines for new albums at the end of a block. It never changes
-or removes a line that is there. album_sources.json remembers, for each artist, which
-MusicBrainz artist was used and which albums were already seen there, so that an album
-deleted from the file is not added again.
+or removes a line that is there, and it reads the file again right before each change,
+because a lookup takes a while and the person may save an edit in that time.
+album_sources.json remembers, for each artist, which MusicBrainz artist was used and
+which albums were already seen there, so that an album deleted from the file is not
+added again.
 """
 
+import json
 import re
 import time
 from datetime import date
@@ -29,7 +32,7 @@ from pathlib import Path
 
 import requests
 
-from common import load_json, norm, save_json, save_text
+from common import norm, save_json, save_text
 
 ALBUMS_FILE = Path("docs/albums.txt")
 SOURCES_FILE = Path("album_sources.json")
@@ -48,13 +51,16 @@ HEADER = """\
 #     Album title | year | optional | a note about the album
 #
 # Two more lines an artist can have: "finished" shows the artist as done without an
-# album list, and "sample first" keeps the artist out of "Up next".
+# album list, and "sample first" keeps the artist out of "Up next". A title that would
+# read as one of these lines, or that starts with #, takes a \\ in front: \\#1 Record | 1972
 """
 NOTHING_FOUND = [
     "  # MusicBrainz had no albums under this name when this block was written.",
     "  # Add albums here: Title | year. If the name was misspelled, correct it in artists.txt and delete this block.",
 ]
 MARKER = re.compile(r"finished|sample first|note\s*:.*", re.I)
+NOT_A_TITLE = re.compile(r"[#\\]|note\s*:", re.I)    # a title that starts like this is written with a \ in front
+DATE = re.compile(r"\d{4}(-\d\d){0,2}")
 BRACKETS = re.compile(r"\s*[(\[][^()\[\]]*[)\]]\s*$")
 MOST_COMPARED = 5       # of several artists with one name, how many have their albums looked at
 
@@ -80,14 +86,20 @@ def blocks_in(lines):
     return found
 
 
-def titles_in(lines, block):
-    """The album titles of one block."""
-    titles = []
+def albums_in(lines, block):
+    """The albums of one block, as (title, year) with '' for a line without a year."""
+    found = []
     for raw in lines[block[0] + 1:block[1]]:
         line = raw.strip()
-        if line and not line.startswith("#") and not MARKER.fullmatch(line):
-            titles.append(line.split("|")[0].strip())
-    return titles
+        if line.startswith("\\"):
+            line = line[1:]                          # an album whatever it looks like
+        elif not line or line.startswith("#") or MARKER.fullmatch(line):
+            continue
+        fields = [field.strip() for field in line.split("|")]
+        rest = [field for field in fields[1:] if field]
+        if fields[0]:
+            found.append((fields[0], rest[0][:4] if rest and DATE.fullmatch(rest[0]) else ""))
+    return found
 
 
 def with_block(lines, listed, name, body):
@@ -111,12 +123,16 @@ def is_future(day, today):
     return day > today[:len(day)]
 
 
-def album_line(album, today):
+def album_line(album, today, eps_optional=True):
     """One line of a block. An album that is not out yet keeps its full date, which is
     how the page knows to show it under "On the calendar" until that day."""
     out = is_future(album["date"], today)
-    fields = [album["title"].replace("|", "/"), album["date"] if out else album["date"][:4]]
-    return "  " + " | ".join(fields + (["optional", "EP"] if album["ep"] else []))
+    title = " ".join(album["title"].replace("|", "/").split())
+    if NOT_A_TITLE.match(title):
+        title = "\\" + title
+    fields = [title, album["date"] if out else album["date"][:4]]
+    return "  " + " | ".join(fields + (["optional"] if album["ep"] and eps_optional else [])
+                              + (["EP"] if album["ep"] else []))
 
 
 def album_key(title):
@@ -125,21 +141,33 @@ def album_key(title):
 
 
 def read_lines(say):
-    """The lines of docs/albums.txt; the header alone when there is no file yet; None when
-    the file can't be read."""
+    """docs/albums.txt as (its lines, how it was saved), or None when the file can't be
+    read. Without a file: the header alone. A line ends at a line feed and nowhere else,
+    which is how the page reads the file too. How it was saved is the mark Windows Notepad
+    puts at the start and the line ending, and a save keeps both."""
     try:
-        return ALBUMS_FILE.read_text(encoding="utf-8-sig").splitlines()
+        text = ALBUMS_FILE.read_bytes().decode("utf-8")
     except FileNotFoundError:
-        return HEADER.splitlines()
+        return HEADER.splitlines(), ("", "\n")
     except UnicodeDecodeError:
         say(f"{ALBUMS_FILE} can't be read as text, so no albums were looked up. Save it as UTF-8.")
         return None
+    mark = "\ufeff" if text.startswith("\ufeff") else ""
+    lines = [line[:-1] if line.endswith("\r") else line for line in text[len(mark):].split("\n")]
+    if lines and not lines[-1]:
+        lines.pop()                                  # what follows the last line end is not a line
+    return lines, (mark, "\r\n" if "\r\n" in text else "\n")
+
+
+def write_lines(lines, saved_as):
+    mark, ending = saved_as
+    save_text(ALBUMS_FILE, mark + ending.join(lines) + ending)
 
 
 def without_block(listed, say=print):
     """The listed artists that have no block yet."""
-    lines = read_lines(say)
-    return [] if lines is None else [name for name in listed if norm(name) not in blocks_in(lines)]
+    read = read_lines(say)
+    return [] if read is None else [name for name in listed if norm(name) not in blocks_in(read[0])]
 
 
 # ---------- MusicBrainz ----------
@@ -234,19 +262,22 @@ def describe(artist):
     return f"{artist['name']} ({detail})" if detail else artist["name"]
 
 
-def find(mb, name, known, spotify_ids, evidence, evidence_is, artists_file, say):
+def find(mb, name, link, chosen, spotify_ids, evidence, evidence_is, artists_file, say):
     """The MusicBrainz artist for a listed name: (its ID, its albums); (None, []) when
     MusicBrainz has no artist of that name; None when the link in the list leads nowhere,
-    which is for the person to put right. `known` is the ID when the list links to the
-    artist or an earlier run chose it. `evidence` is album titles known to be this artist's, and `evidence_is` says
-    in words what they are. Among several artists of one name, the likeliest one that has
-    one of those albums is taken, and without such an album the likeliest by name."""
-    if known:
+    which is for the person to put right. `link` is the ID the list links to, `chosen` the
+    one an earlier run took. `evidence` is album titles known to be this artist's, and
+    `evidence_is` says in words what they are. Among several artists of one name, the
+    likeliest one that has one of those albums is taken, and without such an album the
+    likeliest by name."""
+    for known in filter(None, (link, chosen)):
         albums = release_groups(mb, known)
-        if albums is None:
-            say(f"  {name}: {ARTIST_PAGE}{known} is not an artist on MusicBrainz. Check the link.")
+        if albums is not None:
+            return known, albums
+        if known == link:
+            say(f"  {name}: {ARTIST_PAGE}{known} is not an artist on MusicBrainz. Check the link in {artists_file}.")
             return None
-        return known, albums
+        # The artist an earlier run took is gone from MusicBrainz: look for it again.
     options = candidates(mb, name, spotify_ids)
     if not options:
         say(f"  {name}: MusicBrainz has no artist with this name.{close_names(mb, name)} Check the spelling in "
@@ -287,20 +318,25 @@ def update(listed, links, spotify_ids, liked_albums, artists_file, check=False, 
     spotify_ids: {name: [Spotify artist IDs]}.  liked_albums: {name: album titles}.
     MusicBrainz is contacted only when there is an artist to look up, and a run stopped
     by a busy MusicBrainz keeps what it has done so far."""
-    lines = read_lines(say)
-    if lines is None:
+    read = read_lines(say)
+    if read is None:
         return
     today = today or date.today().isoformat()
-    before = list(lines)
-    blocks = blocks_in(lines)
+    blocks = blocks_in(read[0])
     drafts = [name for name in listed if norm(name) not in blocks]
     checks = [name for name in listed if norm(name) in blocks] if check else []
     if not drafts and not checks:
         return
-    mb = MusicBrainz()
-    sources = load_json(SOURCES_FILE, {})
+    try:
+        sources = json.loads(SOURCES_FILE.read_text(encoding="utf-8")) if SOURCES_FILE.exists() else {}
+    except ValueError:
+        sources = None
     if not isinstance(sources, dict):
-        sources = {}
+        # It says which albums were seen before. Starting it over would hide new releases.
+        say(f"{SOURCES_FILE} is not valid JSON, so no albums were looked up. Fix the file, or delete it "
+            f"and run again.")
+        return
+    mb = MusicBrainz()
     saved_as = {norm(key): key for key in sources}
     was = dict(sources)
 
@@ -314,8 +350,17 @@ def update(listed, links, spotify_ids, liked_albums, artists_file, check=False, 
         saved_as[norm(name)] = name
 
     def look_up(name, evidence, evidence_is):
-        known = links.get(name) or source(name).get("musicbrainz")
-        return find(mb, name, known, spotify_ids.get(name) or [], evidence, evidence_is, artists_file, say)
+        return find(mb, name, links.get(name), source(name).get("musicbrainz"), spotify_ids.get(name) or [],
+                    evidence, evidence_is, artists_file, say)
+
+    def change(edit):
+        """Make one change to the album file as it is now, not as it was when the run began:
+        the lookups take a while, and the person may have saved an edit of their own since."""
+        now = read_lines(say)
+        if now is not None:
+            changed = edit(now[0])
+            if changed is not None:
+                write_lines(changed, now[1])
 
     todo = drafts + checks
     say(f"Looking up albums on MusicBrainz for {count(len(todo), 'artist')}. It allows one request a second "
@@ -328,23 +373,29 @@ def update(listed, links, spotify_ids, liked_albums, artists_file, check=False, 
             if found is None:
                 continue
             artist_id, albums = found
-            if not albums:
+            eps = sum(a["ep"] for a in albums)
+            if albums:
+                # An artist with EPs alone has them as its albums: marked optional, none would count.
+                body = [album_line(a, today, eps_optional=eps < len(albums)) for a in albums]
+                waiting = sum(is_future(a["date"], today) for a in albums)
+                say(f"  {name}: {count(len(albums) - eps, 'album')}"
+                    + (f", {count(eps, 'EP')}{' marked optional' if eps < len(albums) else ''}" if eps else "")
+                    + (f", {waiting} of them not out yet" if waiting else "") + ".")
+            else:
                 # A block all the same, so that the runs after this one do not ask again.
+                body = NOTHING_FOUND
                 if artist_id:     # a misspelled name can be the name of an artist without albums: "Metalica" is one
                     say(f"  {name}: MusicBrainz lists no studio albums or EPs under this name."
                         f"{close_names(mb, name)} If the name is right, add the albums to its block in {ALBUMS_FILE}.")
-                lines = with_block(lines, listed, name, NOTHING_FOUND)
-                remember(name, artist_id, ())
-                continue
-            lines = with_block(lines, listed, name, [album_line(a, today) for a in albums])
+            change(lambda lines: None if norm(name) in blocks_in(lines) else with_block(lines, listed, name, body))
             remember(name, artist_id, (a["id"] for a in albums))
-            eps = sum(a["ep"] for a in albums)
-            waiting = sum(is_future(a["date"], today) for a in albums)
-            say(f"  {name}: {count(len(albums) - eps, 'album')}"
-                + (f", {count(eps, 'EP')} marked optional" if eps else "")
-                + (f", {waiting} of them not out yet" if waiting else "") + ".")
         for name in checks:
-            titles = titles_in(lines, blocks_in(lines)[norm(name)])
+            read = read_lines(say)
+            block = read and blocks_in(read[0]).get(norm(name))
+            if not block:
+                todo.remove(name)                    # its block went while the others were looked up
+                continue
+            titles = [title for title, _ in albums_in(read[0], block)]
             found = look_up(name, titles or liked_albums.get(name) or (),
                             "its block lists" if titles else "your liked songs are on")
             todo.remove(name)
@@ -358,12 +409,22 @@ def update(listed, links, spotify_ids, liked_albums, artists_file, check=False, 
                 new = [a for a in albums if is_future(a["date"], today)]
             else:
                 new = [a for a in albums if a["id"] not in seen]
-            have = {album_key(title) for title in titles}
-            new = [a for a in new if album_key(a["title"]) not in have]
-            at = blocks_in(lines)[norm(name)][1]
-            lines = lines[:at] + [album_line(a, today) for a in new] + lines[at:]
+            lines_added = []
+
+            def add(lines):
+                block = blocks_in(lines).get(norm(name))
+                if block is None:
+                    return None
+                # Not what the block already holds: the same title with the same year, or with no year.
+                have = {(album_key(title), year) for title, year in albums_in(lines, block)}
+                for a in new:
+                    if not {(album_key(a["title"]), a["date"][:4]), (album_key(a["title"]), "")} & have:
+                        lines_added.append(a)
+                return lines[:block[1]] + [album_line(a, today) for a in lines_added] + lines[block[1]:]
+
+            change(add)
             remember(name, artist_id, {*(seen or ()), *(a["id"] for a in albums)})
-            for a in new:
+            for a in lines_added:
                 added += 1
                 say(f"  {name}: added {a['title']} ({a['date']}" + (", not out yet)." if is_future(a["date"], today) else ")."))
         if checks and not added:
@@ -372,7 +433,5 @@ def update(listed, links, spotify_ids, liked_albums, artists_file, check=False, 
         again = "Run ./run.sh --check-releases again to finish." if check else "The next run tries again."
         say(f"MusicBrainz is not answering right now. Not looked up: {', '.join(todo)}. {again}")
     finally:
-        if lines != before:
-            save_text(ALBUMS_FILE, "\n".join(lines) + "\n")
         if sources != was:
             save_json(SOURCES_FILE, sources, sort=True)

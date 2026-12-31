@@ -103,11 +103,16 @@ footer{font-size:12px;color:var(--muted)}
 /* ---- Reading the two text files. The tests run this part outside a browser, so it must not touch the page. ---- */
 const SETTING=/^(playlist|description|page title|page note)\s*:\s*(.*)$/i;
 const LINK=/\s+https?:\/\/\S+$/;                 /* a MusicBrainz link after an artist's name is for the script */
-const slug=s=>s.toLowerCase().normalize("NFKD").replace(/[^\w]+/g,"-").replace(/^-|-$/g,"");
+/* What a tick is saved under. A name in Latin letters keeps the form it always had, oddities included
+   (an accent becomes a dash), so that ticks made long ago still fit. A name with letters of another
+   script keeps those letters, and a name of symbols alone is spelled out by their numbers. */
+const slug=s=>{const t=s.toLowerCase().normalize("NFKD");
+  const made=(/[^\P{L}\p{Script=Latin}]/u.test(t)?t.replace(/[^\p{L}\p{N}]+/gu,"-"):t.replace(/[^\w]+/g,"-")).replace(/^-|-$/g,"");
+  return made||[...s.trim()].map(c=>c.codePointAt(0).toString(16)).join("-");};
 /* The same comparison of names as norm() in common.py: case, accents and punctuation do not count. */
-const norm=name=>{const s=name.normalize("NFKD").replace(/\p{M}/gu,"").replace(/[\u0142\u0141]/g,"l").replace(/\u00f8/g,"o").replace(/\u00e6/g,"ae").toLowerCase().replace(/&/g,"and");
+const norm=name=>{const s=name.normalize("NFKD").replace(/\p{M}/gu,"").toLowerCase().replace(/\u0142/g,"l").replace(/\u00f8/g,"o").replace(/\u00e6/g,"ae").replace(/&/g,"and");
   return s.replace(/[^\p{L}\p{N}]/gu,"")||s.trim();};
-const linesOf=text=>text.replace(/^\ufeff/,"").split(/\r?\n/);
+const linesOf=text=>text.replace(/^\ufeff/,"").split("\n");     /* a line ends at a line feed and nowhere else */
 const DATE=/^\d{4}(-\d\d){0,2}$/;
 
 /* artists.txt: settings, "# Section" and "## Group" headings, and one artist per line. */
@@ -138,13 +143,18 @@ function parseAlbums(text){
       cur={note:"",sample:false,finished:false,albums:[]};
       if(!blocks.has(norm(line)))blocks.set(norm(line),cur);    /* a name with two blocks counts with the first */
       continue;}
-    if(!cur||line.startsWith("#"))continue;
-    if(/^finished$/i.test(line)){cur.finished=true;continue;}
-    if(/^sample first$/i.test(line)){cur.sample=true;continue;}
-    const note=/^note\s*:\s*(.*)$/i.exec(line);
-    if(note){cur.note=note[1];continue;}
+    if(!cur)continue;
+    let album=line;
+    if(line.startsWith("\\"))album=line.slice(1);          /* an album whatever it looks like: \#1 Record | 1972 */
+    else{
+      if(line.startsWith("#"))continue;
+      if(/^finished$/i.test(line)){cur.finished=true;continue;}
+      if(/^sample first$/i.test(line)){cur.sample=true;continue;}
+      const note=/^note\s*:\s*(.*)$/i.exec(line);
+      if(note){cur.note=note[1];continue;}
+    }
     /* Title | year or date | optional | note. Only the title is needed, and a note may hold more bars. */
-    const f=line.split("|").map(x=>x.trim()),rest=f.slice(1).filter(Boolean);
+    const f=album.split("|").map(x=>x.trim()),rest=f.slice(1).filter(Boolean);
     if(!f[0])continue;
     const date=DATE.test(rest[0]||"")?rest.shift():"";
     cur.albums.push({t:f[0],date,opt:rest.some(x=>/^optional$/i.test(x)),n:rest.filter(x=>!/^optional$/i.test(x)).join(" | ")});
@@ -174,13 +184,16 @@ function buildPage(artistsText,albumsText,today){
   return {settings,sections,artists};
 }
 
-/* A tick is saved under the album's artist, title and year. When the year of an album was corrected
-   in albums.txt, its tick no longer fits: carry it over to the one album of that artist with that title. */
+/* A tick is saved under the album's artist, title and year. A tick that no longer fits is carried over
+   to the one album it can mean: the one spelled the same apart from accents and punctuation (the name
+   was respelled), or else the one of that artist with that title (its year was corrected). */
 function carryOver(done,artists){
-  const keys=new Set(),byTitle=new Map(),title=k=>k.replace(/-[^-]*$/,"");
-  for(const a of artists)for(const x of a.albums){keys.add(x.key);byTitle.set(title(x.key),byTitle.has(title(x.key))?null:x.key);}
+  const keys=new Set(),byTitle=new Map(),bySpelling=new Map();
+  const title=k=>k.replace(/-[^-]*$/,""),spelling=k=>k.normalize("NFKD").replace(/[^\p{L}\p{N}:]/gu,"");
+  const note=(map,k,key)=>map.set(k,map.has(k)?null:key);
+  for(const a of artists)for(const x of a.albums){keys.add(x.key);note(byTitle,title(x.key),x.key);note(bySpelling,spelling(x.key),x.key);}
   for(const k of Object.keys(done)){
-    const to=keys.has(k)?null:byTitle.get(title(k));
+    const to=keys.has(k)?null:bySpelling.get(spelling(k))||byTitle.get(title(k));
     if(to){done[to]=true;delete done[k];}
   }
   return done;
@@ -193,7 +206,7 @@ let page=null,done={};
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const MONTHS=["January","February","March","April","May","June","July","August","September","October","November","December"];
-const when=d=>{const [y,m,day]=d.split("-");return day?`out ${MONTHS[m-1]} ${+day}, ${y}`:m?`out in ${MONTHS[m-1]} ${y}`:`out in ${y}`;};
+const when=d=>{const [y,m,day]=d.split("-"),month=MONTHS[m-1];return month&&day?`out ${month} ${+day}, ${y}`:month?`out in ${month} ${y}`:`out in ${y}`;};
 const nameOnly=a=>a.finished&&!a.albums.length;      /* finished before the checklist: shown as a name */
 const isDone=a=>nameOnly(a)||(a.albums.length>0&&a.req.every(x=>done[x.key]));
 
@@ -236,7 +249,8 @@ function nextUp(){for(const a of page.artists){if(a.sample)continue;for(const x 
 
 /* Ticks are saved in this browser, apart for each copy of the page. A browser that has none
    starts from progress.json, a saved copy that sits beside the page. */
-const KEY="album-progress:"+location.pathname,HIDE="album-hide-finished:"+location.pathname;
+const WHERE=location.pathname.replace(/index\.html$/,"");      /* one page, with or without index.html */
+const KEY="album-progress:"+WHERE,HIDE="album-hide-finished:"+WHERE;
 const store={get:k=>{try{return localStorage.getItem(k);}catch(e){return null;}},set:(k,v)=>{try{localStorage.setItem(k,v);}catch(e){}}};
 const stored=k=>{try{const d=JSON.parse(store.get(k)||"null");return d&&typeof d==="object"?d:null;}catch(e){return null;}};
 const save=()=>{store.set(KEY,JSON.stringify(done));$("sync").textContent="Saved on this device";};
@@ -268,8 +282,9 @@ const fetchText=async(name,optional)=>{const r=await fetch(name+"?t="+Date.now()
   const soon=page.artists.flatMap(a=>a.upcoming.map(x=>({a,x}))).sort((p,q)=>p.x.date<q.x.date?-1:1);
   if(soon.length){$("cal").innerHTML="On the calendar: "+soon.map(({a,x})=>`<b>${esc(a.name)}, <i>${esc(x.t)}</i></b> ${when(x.date)}`).join("; ");$("cal").hidden=false;}
   /* This browser's ticks; else the ticks an earlier version of this page saved here under its
-     own name; else the saved copy. */
-  done=carryOver(stored(KEY)||stored("hrq-done")||{...(saved||{})},page.artists);
+     own name; else the saved copy. A browser that has opened the page and ticked nothing has none. */
+  const ticked=d=>d&&Object.keys(d).length?d:null;
+  done=carryOver(ticked(stored(KEY))||ticked(stored("hrq-done"))||{...(saved||{})},page.artists);
   store.set(KEY,JSON.stringify(done));
   const hide=store.get(HIDE);
   if(hide==="1"||(hide===null&&store.get("hrq-hide"))){$("hide-done").checked=true;document.body.classList.add("hide-done");}

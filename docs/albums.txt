@@ -8,7 +8,8 @@
 #     Album title | year | optional | a note about the album
 #
 # Two more lines an artist can have: "finished" shows the artist as done without an
-# album list, and "sample first" keeps the artist out of "Up next".
+# album list, and "sample first" keeps the artist out of "Up next". A title that would
+# read as one of these lines, or that starts with #, takes a \ in front: \#1 Record | 1972
 
 Whitechapel
   finished

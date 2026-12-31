@@ -12,8 +12,7 @@ def norm(name: str) -> str:
     of symbols, such as '!!!', is kept as written, so that it still differs from '?'."""
     s = unicodedata.normalize("NFKD", name)
     s = "".join(c for c in s if not unicodedata.combining(c))
-    s = s.replace("ł", "l").replace("Ł", "l").replace("ø", "o").replace("æ", "ae")
-    s = s.lower().replace("&", "and")
+    s = s.lower().replace("ł", "l").replace("ø", "o").replace("æ", "ae").replace("&", "and")
     return "".join(c for c in s if c.isalnum()) or s.strip()
 
 

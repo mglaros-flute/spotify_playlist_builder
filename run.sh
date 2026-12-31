@@ -33,8 +33,11 @@ if [[ ! -f "$ENV_FILE" ]]; then
   first_run=1
 fi
 
+# --reset asks for the credentials again. The saved ones go only once the new ones are
+# typed, so a reset that is stopped at the question leaves everything as it was.
+reset=""
 if [[ "${1:-}" == "--reset" ]]; then
-  rm -f "$ENV_FILE" .cache
+  reset=1
   shift
 fi
 
@@ -47,9 +50,13 @@ if [[ ! -f .venv/bin/activate ]]; then
 fi
 
 ask_credentials=""
-if [[ ! -f "$ENV_FILE" ]]; then
+if [[ ! -f "$ENV_FILE" || -n "$reset" ]]; then
   ask_credentials=1
-  echo "First-time setup. Get these from your app at https://developer.spotify.com/dashboard"
+  if [[ -n "$reset" ]]; then
+    echo "Enter your app's credentials again. They are at https://developer.spotify.com/dashboard"
+  else
+    echo "First-time setup. Get these from your app at https://developer.spotify.com/dashboard"
+  fi
   read -r -p "Spotify Client ID: " client_id
   read -r -s -p "Spotify Client Secret (hidden): " client_secret
   echo
@@ -127,6 +134,7 @@ if [[ -n "$ask_credentials" ]]; then
     printf 'SPOTIPY_CLIENT_ID=%q\nSPOTIPY_CLIENT_SECRET=%q\nSPOTIPY_REDIRECT_URI=%q\n' \
       "$client_id" "$client_secret" "$REDIRECT_URI" > "$ENV_FILE" )
   chmod 600 "$ENV_FILE"
+  rm -f .cache                # a saved login belongs to the credentials it was made with
   echo "Saved credentials to $ENV_FILE (only your user can read it)."
 fi
 

@@ -103,7 +103,7 @@ Each artist is looked up once, when it is new to the list. The lookup can take a
 
 **While you listen.** Tick albums off on the page and like songs on Spotify. Run `./run.sh` whenever you want the playlist brought up to date.
 
-The two commands differ in one thing: only `--publish` changes the page on GitHub.
+The two commands differ in one thing: only `--publish` changes the page on GitHub. It commits the list files and nothing else, then pushes your branch, so commits of your own that you have not pushed yet go with it.
 
 | Command | Playlist on Spotify | The two lists on this computer | Your page on GitHub |
 | --- | --- | --- | --- |
@@ -158,8 +158,9 @@ Kyuss
 - **The blocks are yours to edit.** Add a line for an album the draft missed, delete a line to drop an album, add or remove `| optional`, correct a year, or add a note after the last `|`. A run only ever adds lines and never changes or removes one of yours. To have a block written afresh, delete it and run again.
 - **A name MusicBrainz has nothing for gets a block that says so.** Type the albums into that block, or correct the name in `artists.txt` and delete the block.
 - **Three more lines are possible in a block.** `note:` shows a line under the artist's name. `finished` shows an artist without albums as done. `sample first` keeps the artist out of "Up next".
+- **A title that starts with `#` or `note:`** takes a `\` in front, as in `\#1 Record | 1972`, so that it is not read as a remark or a note. The script writes such titles that way itself.
 - **An album that is not out yet** carries its full date, such as `2027-03-12`. The page lists it under "On the calendar" until that day and as an album from then on.
-- **`./run.sh --check-releases`** looks on MusicBrainz for albums that came out since the last look and adds them at the end of their blocks. An album you deleted is not added again.
+- **`./run.sh --check-releases`** looks on MusicBrainz for albums that came out since the last look and adds them at the end of their blocks. An album you deleted is not added again. The first check of a block that you typed yourself, as all blocks of the included list were, adds only albums that are not out yet: everything else MusicBrainz lists is taken as already there or left out on purpose. Later checks add whatever is new.
 - **A block whose artist you removed from `artists.txt`** stays in the file and is not shown.
 
 When several artists share a name, the run takes the one that has an album your liked songs are on and tells you which one it took. When you have no liked song by the artist yet, it takes the best match by name and lists the others with their MusicBrainz links. If it took the wrong one, put the right artist's link from [musicbrainz.org](https://musicbrainz.org) after the name in `artists.txt`, delete the artist's block in `albums.txt`, and run again:
@@ -175,7 +176,7 @@ Attila https://musicbrainz.org/artist/THE-ARTIST-ID
 - **Ticks are saved in your browser,** on the device you ticked them on. They are not sent anywhere.
 - **To carry ticks to another device,** click **Export progress** on the page, then **Import progress** on the other device.
 - **To give every new browser your ticks,** save the exported file as `docs/progress.json` and publish. A browser that already has ticks of its own keeps them.
-- **A tick belongs to an album's artist, title and year.** Correcting a year keeps the tick. After you retitle an album, tick it again.
+- **A tick belongs to an album's artist, title and year.** Correcting a year, or the accents and punctuation of a name, keeps the tick. After you retitle an album, tick it again.
 - **A page opened straight from the file** cannot read the text files, because browsers block that. Use `./run.sh --preview`.
 
 ## Usage
@@ -256,6 +257,8 @@ A brief Spotify server error is retried up to three times. A rate limit is never
 
 **An artist's albums are wrong or incomplete.** Edit the artist's block in `docs/albums.txt`: every line is `Title | year`. Your edits stay, because a run only ever adds lines.
 
+**"git could not save the lists"** with "Please tell me who you are" or "no email was given". Git needs a name and an email address for the commit that `--publish` makes. Set them once in your copy with `git config user.name "Your Name"` and `git config user.email "you@example.com"`. GitHub shows an address that keeps yours private under **Settings**, **Emails**.
+
 **An artist shows another artist's albums.** Several artists share that name. Follow [the steps for a shared name](#docsalbumstxt-their-albums): put the right MusicBrainz link after the name, delete the block, and run again.
 
 **The page says it could not read the text files.** You opened `docs/index.html` straight from the folder. Run `./run.sh --preview` instead.
@@ -268,7 +271,9 @@ A brief Spotify server error is retried up to three times. A rate limit is never
 
 **You deleted the playlist in Spotify and it does not come back.** Spotify only removes a deleted playlist from your library ([playlists](https://developer.spotify.com/documentation/web-api/concepts/playlists)). It still exists under its ID, and the script keeps updating that hidden copy. Run `./run.sh --full` once to create a new playlist.
 
-**You chose the wrong list during setup.** If you kept the included list and want your own, delete `docs/artists.txt` and run `./run.sh`: it asks for a playlist name and starts an empty list. Starting a list never deletes the one before it. The old list, its albums and ticks, its artist IDs and what this computer remembers about its playlist move to a `list-backup-<date>` folder, and the old playlist stays on Spotify as it is. If you started your own list by mistake, `cp -R list-backup-<date>/. .` puts the old one back.
+**You chose the wrong list during setup.** If you kept the included list and want your own, delete `docs/artists.txt` and run `./run.sh`: it asks for a playlist name and starts an empty list. Git still has the included list. The rest of the old list (its albums and ticks, its artist IDs and what this computer remembers about its playlist) moves to a `list-backup-<date>` folder, and the old playlist stays on Spotify as it is.
+
+If you started your own list by mistake, `cp -R list-backup-<date>/. .` puts the old one back. If you had already built a playlist from the new list, delete `.playlist_state.json` first. Otherwise the next run renames that playlist and fills it from the old list.
 
 **`artist_ids.json` "is not valid JSON".** A hand edit left a syntax error, often a trailing comma. Fix the line the message points to. The script never overwrites a file it cannot read.
 

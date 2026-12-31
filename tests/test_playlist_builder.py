@@ -342,6 +342,14 @@ class ArtistList(ScriptCase):
         self.use_list(ARTISTS + "Playlist: Another Name\n")
         self.assert_stops("line 11")
 
+    def test_mark_git_left_in_the_list_stops_the_run(self):
+        # After two computers changed the same lines, git marks the place. A mark is no artist.
+        self.use_list(ARTISTS.replace("Gamma\n", "<<<<<<< HEAD\nGamma\n=======\nGama\n>>>>>>> other\n"))
+        with self.assertRaises(SystemExit) as stop:
+            self.run_script()
+        self.assertIn("line 9: this is a mark git leaves", str(stop.exception))
+        self.assertEqual(self.sp.calls, [])
+
     def test_list_without_artists_stops_the_run(self):
         self.use_list(f"Playlist: {PLAYLIST}\n\n# Nothing below this heading yet\n")
         self.assert_stops("lists no artists yet")
@@ -1233,6 +1241,17 @@ class RunScript(unittest.TestCase):
         os.utime(self.folder / "requirements.txt", (later, later))
         self.run_script()
         self.assertEqual(self.calls()[0], INSTALL)
+
+    def test_reset_stopped_at_the_question_leaves_everything_as_it_was(self):
+        self.run_script(typed="old-id\nold-secret\n2\n")
+        (self.folder / ".cache").write_text("saved login", encoding="utf-8")
+        self.calls()
+        stopped = self.run_script("--reset", typed="")
+        self.assertNotEqual(stopped.returncode, 0)
+        self.assertTrue((self.folder / ".cache").exists())
+        done = self.run_script()                              # no question about the list: this is no first run
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.calls(), [self.started(client_id="old-id")])
 
     def test_reset_forgets_the_credentials_and_the_saved_login(self):
         self.run_script(typed="old-id\nold-secret\n2\n")

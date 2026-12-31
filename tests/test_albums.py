@@ -49,22 +49,58 @@ const built = page.exports.buildPage(asked.artists, asked.albums, asked.today);
 console.log(JSON.stringify({ page: built, ticks: page.exports.carryOver(asked.ticks, built.artists) }));
 """
 
+# Runs the whole of the page's script against a stand-in for the browser: elements that
+# only remember what was put in them, a storage, and the files the page asks for.
+BROWSER_DRIVER = """
+const fs = require("fs");
+const html = fs.readFileSync(process.argv[2], "utf8");
+const source = html.slice(html.indexOf("<script>") + 8, html.lastIndexOf("</script>"));
+const asked = JSON.parse(fs.readFileSync(0, "utf8"));
+const elements = {}, onChange = [], kept = { ...asked.storage };
+const element = id => elements[id] || (elements[id] = { id, innerHTML: "", textContent: "", hidden: false, style: {},
+  dataset: {}, addEventListener() {}, classList: { add() {}, toggle() {} } });
+const browser = {
+  document: { title: "", body: { classList: { add() {}, toggle() {} } }, getElementById: element,
+    querySelector: () => null, querySelectorAll: () => [], createElement: () => ({ click() {} }),
+    addEventListener: (kind, heard) => { if (kind === "change") onChange.push(heard); } },
+  location: { pathname: asked.pathname },
+  localStorage: { getItem: key => (key in kept ? kept[key] : null), setItem: (key, value) => { kept[key] = String(value); } },
+  fetch: async address => { const text = asked.files[address.split("?")[0]];
+    return { ok: text != null, text: async () => text || "" }; },
+};
+new Function(...Object.keys(browser), "module", source)(...Object.values(browser), undefined);
+setTimeout(() => {
+  for (const key of asked.ticks) onChange.forEach(heard => heard({ target: { id: "", checked: true, dataset: { key } } }));
+  console.log(JSON.stringify({ main: element("main").innerHTML, calendar: element("cal").innerHTML,
+    title: element("title").textContent, ticked: Number(element("st-albums").textContent), storage: kept }));
+}, 100);
+"""
+
 
 def setUpModule():
     no_real_musicbrainz()
 
 
-def read_by_the_page(artists, album_text, today="2026-06-15", ticks=None):
-    """What docs/index.html makes of the two text files: (page, ticks after carrying over)."""
+def node(driver, asked):
     with tempfile.TemporaryDirectory() as folder:
-        driver = Path(folder) / "driver.js"
-        driver.write_text(PAGE_DRIVER, encoding="utf-8")
-        asked = json.dumps({"artists": artists, "albums": album_text, "today": today, "ticks": ticks or {}})
-        done = subprocess.run([NODE, str(driver), str(PAGE)], input=asked, capture_output=True, text=True,
+        path = Path(folder) / "driver.js"
+        path.write_text(driver, encoding="utf-8")
+        done = subprocess.run([NODE, str(path), str(PAGE)], input=json.dumps(asked), capture_output=True, text=True,
                               encoding="utf-8", timeout=60)
     if done.returncode:
         raise AssertionError(done.stderr)
-    answer = json.loads(done.stdout)
+    return json.loads(done.stdout)
+
+
+def opened_in_a_browser(files, storage=None, pathname="/copy/", ticks=()):
+    """The page after it was opened and the albums with these keys were ticked: what it shows,
+    how many albums count as ticked, and what the browser keeps."""
+    return node(BROWSER_DRIVER, {"files": files, "storage": storage or {}, "pathname": pathname, "ticks": list(ticks)})
+
+
+def read_by_the_page(artists, album_text, today="2026-06-15", ticks=None):
+    """What docs/index.html makes of the two text files: (page, ticks after carrying over)."""
+    answer = node(PAGE_DRIVER, {"artists": artists, "albums": album_text, "today": today, "ticks": ticks or {}})
     return answer["page"], answer["ticks"]
 
 
@@ -244,6 +280,7 @@ class Drafting(AlbumCase):
         self.assertIn("MusicBrainz is not answering right now. Not looked up: Delta. The next run tries again.", out)
         self.assertIn("Gamma\n  Zenith | 2001\n", self.album_text())
         self.assertNotIn("Delta", self.album_text())
+        self.assertEqual(self.sources()["Gamma"], {"musicbrainz": mbid(1), "seen": [mbid(11)]})   # and which Gamma it was
         self.mb.answers_left = None
         self.mb.calls.clear()
         self.run_script()
@@ -301,14 +338,78 @@ class Drafting(AlbumCase):
 
     @unittest.skipUnless(NODE, "the page's script needs Node")
     def test_block_the_script_drafts_is_what_the_page_shows(self):
+        # Also for titles that, written plainly, would read as a remark, a note or a mark.
         self.forget("Gamma")
         self.mb.add_artist(1, "Gamma", album(11, "Zenith", "2001-06-01"), album(12, "Short One", "2003", "EP"),
-                           album(13, "Next", "2099-05-01"))
+                           album(13, "Next", "2099-05-01"), album(14, "#1 Record", "1972"),
+                           album(15, "Note: To Self", "1975"), album(16, "Finished", "1980"),
+                           album(17, "Two\u2028Lines", "1985"))
         self.run_script()
+        self.assertIn("Gamma\n  \\#1 Record | 1972\n  \\Note: To Self | 1975\n  Finished | 1980\n  Two Lines | 1985\n",
+                      self.album_text())
         page, _ = read_by_the_page(script.ARTISTS_FILE.read_text(encoding="utf-8"), self.album_text())
         gamma = next(a for a in page["artists"] if a["name"] == "Gamma")
-        self.assertEqual(shown(gamma), [("Zenith", "2001", False, ""), ("Short One", "2003", True, "EP")])
+        self.assertEqual(shown(gamma), [("#1 Record", "1972", False, ""), ("Note: To Self", "1975", False, ""),
+                                        ("Finished", "1980", False, ""), ("Two Lines", "1985", False, ""),
+                                        ("Zenith", "2001", False, ""), ("Short One", "2003", True, "EP")])
+        self.assertEqual((gamma["note"], gamma["finished"]), ("", False))
         self.assertEqual([(a["t"], a["date"]) for a in gamma["upcoming"]], [("Next", "2099-05-01")])
+
+    def test_script_and_page_read_an_album_file_alike(self):
+        lines = Page.ALBUM_TEXT.splitlines()
+        blocks = albums.blocks_in(lines)
+        page, _ = read_by_the_page("Playlist: P\nAlpha\nBeta\nGamma\nOmega\n", Page.ALBUM_TEXT, today="2100-01-01")
+        for artist in page["artists"]:
+            with self.subTest(artist=artist["name"]):
+                self.assertEqual(albums.albums_in(lines, blocks[script.norm(artist["name"])]),
+                                 [(a["t"], a["y"]) for a in artist["albums"]])
+
+    def test_edit_you_save_while_albums_are_looked_up_is_kept(self):
+        # A lookup can take minutes. The file is read again right before it is added to.
+        self.forget("Gamma")
+        self.mb.add_artist(1, "Gamma", album(11, "Zenith", "2001"))
+        answer = self.mb.get
+
+        def edited_meanwhile(path, **params):
+            self.use_albums(self.album_text().replace("  First Light | 2000\n",
+                                                      "  First Light | 2000 | my note\n  Added By Hand | 2005\n"))
+            return answer(path, **params)
+        self.mb.get = edited_meanwhile
+        self.run_script()
+        self.assertIn("Alpha\n  First Light | 2000 | my note\n  Added By Hand | 2005\n", self.album_text())
+        self.assertIn("Gamma\n  Zenith | 2001\n", self.album_text())
+
+    def test_file_saved_by_notepad_keeps_its_mark_and_its_line_ends(self):
+        # Only a line feed ends a line. The odd separator in the note came with pasted text.
+        mine = ALBUMS.replace("Gamma\n  Zenith | 2001\n\n", "").replace(
+            "  First Light | 2000\n", "  note: seen live\u2028great show\n  First Light | 2000\n")
+        albums.ALBUMS_FILE.write_bytes(("\ufeff" + mine.replace("\n", "\r\n")).encode("utf-8"))
+        self.mb.add_artist(1, "Gamma", album(11, "Zenith", "2001"))
+        self.run_script()
+        saved = albums.ALBUMS_FILE.read_bytes().decode("utf-8")
+        self.assertTrue(saved.startswith("\ufeffAlpha\r\n  note: seen live\u2028great show\r\n  First Light | 2000\r\n"))
+        self.assertIn("\r\nGamma\r\n  Zenith | 2001\r\n", saved)
+        self.assertEqual(saved.count("\n"), saved.count("\r\n"))
+        self.assertEqual(saved.replace("\r\n", "\n").replace("Gamma\n  Zenith | 2001\n\n", ""), "\ufeff" + mine)
+
+    def test_artist_with_eps_alone_has_them_as_its_albums(self):
+        # Marked optional, none of them would count, and the page would show the artist as done.
+        self.forget("Delta")
+        self.mb.add_artist(1, "Delta", album(11, "One", "2019", "EP"), album(12, "Two", "2021", "EP"))
+        self.assertIn("Delta: 0 albums, 2 EPs.", self.run_script())
+        self.assertIn("Delta\n  One | 2019 | EP\n  Two | 2021 | EP\n", self.album_text())
+
+    def test_album_sources_file_that_cannot_be_read_is_left_as_it_is(self):
+        self.forget("Gamma")
+        self.mb.add_artist(1, "Gamma", album(11, "Zenith", "2001"))
+        for broken in ('{"Gamma": {"seen": [', '["not", "a", "table"]'):
+            with self.subTest(broken=broken):
+                albums.SOURCES_FILE.write_text(broken, encoding="utf-8")
+                out = self.run_script()
+                self.assertIn("album_sources.json is not valid JSON, so no albums were looked up.", out)
+                self.assertEqual(albums.SOURCES_FILE.read_text(encoding="utf-8"), broken)
+                self.assertEqual(self.mb.calls, [])
+                self.assertNotIn("Gamma", self.album_text())
 
 
 class CheckingReleases(AlbumCase):
@@ -360,8 +461,8 @@ class CheckingReleases(AlbumCase):
             self.assertEqual(not albums.is_future(day, "2026-12-30"), out, day)
 
     def test_of_several_artists_with_one_name_the_one_whose_albums_the_block_holds_is_checked(self):
-        self.everyone_on_musicbrainz()
         self.mb.add_artist(9, "Gamma", album(91, "Polka Party", "1975"), album(92, "Polka Again", "2099"))
+        self.everyone_on_musicbrainz()                       # the other Gamma comes first in a search
         self.mb.artists[mbid(3)]["albums"].append(album(32, "Soon", "2099-01-01"))
         self.run_script("--check-releases")
         self.assertIn("Gamma\n  Zenith | 2001\n  Soon | 2099-01-01\n", self.album_text())
@@ -375,6 +476,36 @@ class CheckingReleases(AlbumCase):
         self.assertIn("Newcomer: added Hello (2024).", out)
         self.assertTrue(self.album_text().endswith("  Hello | 2024\n  Again | 2025\n"))
         self.assertEqual(self.sources()["Newcomer"]["musicbrainz"], mbid(5))
+
+    def test_check_adds_a_new_album_with_the_title_of_an_older_one(self):
+        # A band's second self-titled album. A title you typed yourself is still not added twice.
+        ids = self.everyone_on_musicbrainz()
+        self.forget("Gamma")
+        self.run_script()
+        self.use_albums(self.album_text().replace("  Zenith | 2001\n", "  Zenith | 2001\n  Typed By Hand | 2024\n"))
+        self.mb.artists[ids["Gamma"]]["albums"] += [album(32, "Zenith", "2020"), album(33, "Typed by hand", "2024")]
+        self.run_script("--check-releases")
+        self.assertIn("Gamma\n  Zenith | 2001\n  Typed By Hand | 2024\n  Zenith | 2020\n\nDelta\n", self.album_text())
+
+    def test_edit_you_save_during_a_check_is_kept(self):
+        ids = self.everyone_on_musicbrainz()
+        self.mb.artists[ids["Delta"]]["albums"].append(album(42, "Soon", "2099-01-01"))
+        answer = self.mb.get
+
+        def edited_meanwhile(path, **params):
+            self.use_albums(self.album_text().replace("  Debut | 1999\n", "  Debut | 1999 | my note\n"))
+            return answer(path, **params)
+        self.mb.get = edited_meanwhile
+        self.run_script("--check-releases")
+        self.assertTrue(self.album_text().endswith("Delta\n  Debut | 1999 | my note\n  Soon | 2099-01-01\n"))
+
+    def test_artist_musicbrainz_no_longer_has_under_its_old_id_is_looked_for_again(self):
+        ids = self.everyone_on_musicbrainz()
+        albums.SOURCES_FILE.write_text(json.dumps({"Gamma": {"musicbrainz": mbid(99), "seen": [mbid(31)]}}),
+                                       encoding="utf-8")
+        self.mb.artists[ids["Gamma"]]["albums"].append(album(32, "Nadir", "2003"))
+        self.assertIn("Gamma: added Nadir (2003).", self.run_script("--check-releases"))
+        self.assertEqual(self.sources()["Gamma"]["musicbrainz"], ids["Gamma"])
 
     def test_plain_run_does_not_check(self):
         ids = self.everyone_on_musicbrainz()
@@ -518,6 +649,8 @@ class Publishing(AlbumCase):
 
     def test_publish_sends_the_lists_and_only_the_lists(self):
         Path("README.md").write_text("changed here, not for publishing\n", encoding="utf-8")
+        Path("notes.txt").write_text("set aside for a commit of my own\n", encoding="utf-8")
+        self.git("add", "notes.txt")
         self.use_list(ARTISTS + "Omega\n")
         self.mb.add_artist(1, "Omega", album(11, "Last", "2010"))
         self.sp.like(track("a1", "Opener", "A", "Alpha"))
@@ -568,6 +701,40 @@ class Publishing(AlbumCase):
             self.run_script("--publish")
         self.assertIn("not a Git copy", str(stop.exception))
         self.assertEqual(self.sp.calls, [])
+
+    def test_folder_inside_another_repository_is_not_published_from(self):
+        # A copy unpacked from a ZIP into a folder that some other repository holds.
+        inner = Path("unpacked")
+        shutil.copytree("docs", inner / "docs")
+        before = self.git("rev-parse", "HEAD")
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(inner)
+        with self.assertRaises(SystemExit) as stop:
+            self.run_script("--publish")
+        self.assertIn("not a Git copy", str(stop.exception))
+        self.assertEqual(self.sp.calls, [])
+        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=no"), "")
+
+    def test_unsaved_work_that_cannot_be_put_back_stops_the_publish(self):
+        self.git("clone", str(self.github), str(self.other))
+        self.sign(self.other)
+        (self.other / "README.md").write_text("changed on the other computer\n", encoding="utf-8")
+        self.git("commit", "-am", "From the other computer", cwd=self.other)
+        self.git("push", cwd=self.other)
+        Path("README.md").write_text("changed here and not saved\n", encoding="utf-8")
+        with self.assertRaises(SystemExit) as stop:
+            self.run_script("--publish")
+        self.assertIn("your unsaved changes to README.md could not be put back", str(stop.exception))
+        self.assertEqual(self.sp.calls, [])
+
+    def test_git_that_cannot_save_the_lists_says_so(self):
+        self.use_list(ARTISTS.replace("Delta", "Delta One"))
+        Path(".git", "index.lock").touch()                   # as another git program at work would
+        with self.assertRaises(SystemExit) as stop:
+            self.run_script("--publish")
+        self.assertIn("git could not save the lists", str(stop.exception))
+        self.assertNotIn("Delta One", self.on_github("docs/artists.txt"))
 
     def test_branch_that_follows_none_on_github_is_told_so_before_anything_runs(self):
         self.git("checkout", "-b", "experiment")
@@ -626,6 +793,7 @@ class Preview(ScriptCase):
             server = script.page_server()
         self.addCleanup(server.server_close)
         self.assertNotEqual(server.server_address[1], taken.getsockname()[1])
+        self.assertEqual(server.server_address[0], "127.0.0.1")      # still for this computer alone
 
     def test_preview_opens_the_browser_and_touches_neither_spotify_nor_the_lists(self):
         script.ARTISTS_FILE.unlink()                         # not needed for a look at the page
@@ -679,20 +847,21 @@ Omega
     def test_page_and_script_read_the_same_artists_from_a_list(self):
         link = f"https://musicbrainz.org/artist/{mbid(7)}"
         text = ("\ufeff playlist :  Road Trip \nPAGE TITLE: My Queue\nPage note: Checked in June.\n# One\nMgła\nmgla\n"
-                f"## A Group\nSimon & Garfunkel   {link}\n\n# Two\n!!!\nÆon Flux\n#\nLast\n").replace("\n", "\r\n")
+                f"## A Group\nSimon & Garfunkel   {link}\n\n# Two\n!!!\nÆon Flux\næON FLUX\nOdd\u2028Name\n#\nLast\n"
+                ).replace("\n", "\r\n")
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "artists.txt"
             path.write_bytes(text.encode("utf-8"))
             settings, names, links = script.load_artist_list(path)
         page, _ = read_by_the_page(text, "")
         self.assertEqual([a["name"] for a in page["artists"]], names)
-        self.assertEqual(names, ["Mgła", "Simon & Garfunkel", "!!!", "Æon Flux", "Last"])
+        self.assertEqual(names, ["Mgła", "Simon & Garfunkel", "!!!", "Æon Flux", "Odd\u2028Name", "Last"])
         self.assertEqual(links, {"Simon & Garfunkel": mbid(7)})
         self.assertEqual(page["settings"], settings)
         self.assertEqual(settings, {"playlist": "Road Trip", "page title": "My Queue", "page note": "Checked in June."})
         self.assertEqual([(s["title"], [(g["name"], g["artists"]) for g in s["groups"]]) for s in page["sections"]],
                          [("One", [("", ["Mgła"]), ("A Group", ["Simon & Garfunkel"])]),
-                          ("Two", [("", ["!!!", "Æon Flux"])]), ("", [("", ["Last"])])])
+                          ("Two", [("", ["!!!", "Æon Flux", "Odd\u2028Name"])]), ("", [("", ["Last"])])])
 
     def test_page_and_script_read_the_shipped_list_alike(self):
         shipped = ROOT / "docs" / "artists.txt"
@@ -732,6 +901,19 @@ Omega
         # An album and its EP of the same name and year must not share a tick.
         page, _ = read_by_the_page("Playlist: P\nAlpha\n", "Alpha\n  Same | 2003\n  Same | 2003 | optional | EP\n")
         self.assertEqual([a["key"] for a in page["artists"][0]["albums"]], ["alpha:same-2003", "alpha:same-2003-2"])
+        # Names in other scripts and names of symbols alone get keys of their own, too.
+        page, _ = read_by_the_page("Playlist: P\nКино\nАлиса\n!!!\n???\n",
+                                   "Кино\n  Ночь | 1986\n\nАлиса\n  Ночь | 1986\n\n!!!\n  One | 2001\n\n???\n  One | 2001\n")
+        self.assertEqual([a["albums"][0]["key"] for a in page["artists"]],
+                         ["кино:ночь-1986", "алиса:ночь-1986", "21-21-21:one-2001", "3f-3f-3f:one-2001"])
+
+    def test_keys_of_the_shipped_lists_are_the_ones_the_saved_ticks_were_made_under(self):
+        docs = ROOT / "docs"
+        page, _ = read_by_the_page((docs / "artists.txt").read_text(encoding="utf-8"),
+                                   (docs / "albums.txt").read_text(encoding="utf-8"))
+        keys = {a["key"] for artist in page["artists"] for a in artist["albums"]}
+        ticked = set(json.loads((docs / "progress.json").read_text(encoding="utf-8"))["done"])
+        self.assertLessEqual(len(ticked - keys), 1, sorted(ticked - keys))     # one tick was stale on the old page too
 
     def test_tick_follows_an_album_whose_year_was_corrected(self):
         album_text = "Alpha\n  First | 2000\n  Second | 2001\n  Twice | 1990\n  Twice | 2010\n"
@@ -742,6 +924,39 @@ Omega
                                  "alpha:second-2001": True,                  # the one album with that title
                                  "alpha:twice-2000": True,                   # two albums it could be: left alone
                                  "alpha:no-longer-listed-1999": True})
+
+    def test_tick_follows_an_artist_or_a_title_that_was_respelled(self):
+        # Ticked as "Motley Crue", "Dr Feelgood"; the accents and the full stop came later.
+        _, after = read_by_the_page("Playlist: P\nMötley Crüe\n", "Mötley Crüe\n  Dr. Feelgood | 1989\n",
+                                    ticks={"motley-crue:dr-feelgood-1989": True})
+        self.assertEqual(after, {"mo-tley-cru-e:dr-feelgood-1989": True})
+
+    FILES = {"artists.txt": "Playlist: P\nAlpha\n", "albums.txt": "Alpha\n  First | 2000\n  Second | 2001\n"}
+
+    def test_browser_without_ticks_starts_from_the_saved_copy(self):
+        saved = dict(self.FILES, **{"progress.json": json.dumps({"done": {"alpha:first-2000": True}})})
+        visited = opened_in_a_browser(self.FILES)                                # before a saved copy was published
+        self.assertEqual(visited["ticked"], 0)
+        self.assertEqual(opened_in_a_browser(saved, storage=visited["storage"])["ticked"], 1)
+        mine = opened_in_a_browser(self.FILES, ticks=["alpha:second-2001"])      # a browser with ticks keeps its own
+        again = opened_in_a_browser(saved, storage=mine["storage"])
+        self.assertEqual((again["ticked"], json.loads(again["storage"]["album-progress:/copy/"])),
+                         (1, {"alpha:second-2001": True}))
+
+    def test_ticks_are_the_same_at_the_address_with_and_without_index_html(self):
+        ticked = opened_in_a_browser(self.FILES, ticks=["alpha:first-2000"])
+        self.assertEqual(opened_in_a_browser(self.FILES, storage=ticked["storage"], pathname="/copy/index.html")["ticked"], 1)
+
+    def test_text_from_the_lists_is_shown_as_text_never_as_markup(self):
+        sharp = '<img src=x onerror="alert(1)">'
+        shown_page = opened_in_a_browser({
+            "artists.txt": f"Playlist: {sharp}\nPage note: {sharp}\n# {sharp}\n## {sharp}\n{sharp}\nPending {sharp}\n",
+            "albums.txt": f"{sharp}\n  note: {sharp}\n  {sharp} | 2001 | {sharp}\n  Later {sharp} | 2099-13-40\n"})
+        self.assertIn("&lt;img", shown_page["main"])
+        for part in ("main", "calendar"):
+            self.assertNotIn("<img", shown_page[part])
+            self.assertNotIn('onerror="alert', shown_page[part])
+        self.assertIn("out in 2099", shown_page["calendar"])                     # a month that is no month
 
 
 if __name__ == "__main__":
