@@ -1,6 +1,8 @@
-"""Tests for playlist_builder.py and run.sh. They run the real script against a fake
-Spotify that lives inside the test process (tests/fake_spotify.py), and run.sh against a
-stand-in for python3, so they need no account, install nothing and send nothing to Spotify.
+"""Tests for the playlist: playlist_builder.py and run.sh. They run the real script
+against a fake Spotify that lives inside the test process (tests/fake_spotify.py), and
+run.sh against a stand-in for python3, so they need no account, install nothing and send
+nothing to Spotify. The album page and everything that feeds it is tested in
+tests/test_albums.py.
 
 Run them with:  python -m unittest discover -s tests
 """
@@ -12,7 +14,6 @@ import io
 import itertools
 import json
 import os
-import re
 import shutil
 import socket
 import stat
@@ -36,6 +37,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import playlist_builder as script  # noqa: E402
+from fake_musicbrainz import FakeMusicBrainz  # noqa: E402
 from fake_spotify import FakeSpotify, track  # noqa: E402
 
 PLAYLIST = "My Favorites"
@@ -53,13 +55,43 @@ Gamma
 Delta
 """
 
+# Same shape as docs/albums.txt. Every artist of the list has its block here, so a run
+# has no albums to look up unless a test changes one of the two files.
+ALBUMS = """Alpha
+  First Light | 2000
+
+Beta
+  finished
+
+Gamma
+  Zenith | 2001
+
+Delta
+  Debut | 1999
+"""
+
+
+def no_real_musicbrainz():
+    """Call from setUpModule. From then on a test that has not put a stand-in in
+    MusicBrainz's place fails at once, before a request can leave this computer."""
+    def refuse(*args, **kwargs):
+        raise AssertionError("This test reached for the real MusicBrainz. Give it a FakeMusicBrainz.")
+    guard = mock.patch.object(script.albums, "MusicBrainz", refuse)
+    guard.start()
+    unittest.addModuleCleanup(guard.stop)
+
+
+def setUpModule():
+    no_real_musicbrainz()
+
 
 def uri(tid):
     return f"spotify:track:{tid}"
 
 
 class ScriptCase(unittest.TestCase):
-    """Runs the script in an empty folder with an artist list and a fake Spotify."""
+    """Runs the script in an empty folder with an artist list, an album list, a fake
+    Spotify and a fake MusicBrainz, so that no test can reach either service."""
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -68,10 +100,13 @@ class ScriptCase(unittest.TestCase):
         os.chdir(folder.name)
         Path("docs").mkdir()
         self.use_list(ARTISTS)
+        script.albums.ALBUMS_FILE.write_text(ALBUMS, encoding="utf-8")
         self.sp = FakeSpotify()
-        patcher = mock.patch.object(script, "make_client", return_value=self.sp)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self.mb = FakeMusicBrainz()
+        for patcher in (mock.patch.object(script, "make_client", return_value=self.sp),
+                        mock.patch.object(script.albums, "MusicBrainz", return_value=self.mb)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def use_list(self, text):
         script.ARTISTS_FILE.write_text(text, encoding="utf-8")
@@ -267,16 +302,9 @@ class ArtistList(ScriptCase):
         return script.load_artist_list(script.ARTISTS_FILE)[1]
 
     def test_shipped_list_is_readable(self):
-        settings, artists = script.load_artist_list(ROOT / "docs" / "artists.txt")
+        settings, artists, _ = script.load_artist_list(ROOT / "docs" / "artists.txt")
         self.assertTrue(settings["playlist"])
         self.assertGreater(len(artists), 0)
-
-    def test_shipped_list_names_the_artists_of_the_shipped_album_page_in_the_same_order(self):
-        # The page still carries its own copy of the names, so the two must not drift apart.
-        page = (ROOT / "docs" / "index.html").read_text(encoding="utf-8")
-        finished = json.loads(re.search(r"const DONE_BANDS=(\[.*?\]);", page, re.S).group(1))
-        entries = re.findall(r'^\s*\["((?:[^"\\]|\\.)*)",', page, re.M)
-        self.assertEqual(script.load_artist_list(ROOT / "docs" / "artists.txt")[1], finished + entries)
 
     def test_artists_come_in_list_order_and_headings_are_skipped(self):
         self.assertEqual(self.artists(), ["Alpha", "Beta", "Gamma", "Delta"])
@@ -301,7 +329,8 @@ class ArtistList(ScriptCase):
 
     def test_list_saved_by_windows_notepad_is_read_the_same(self):
         script.ARTISTS_FILE.write_bytes(b"\xef\xbb\xbf" + ARTISTS.replace("\n", "\r\n").encode("utf-8"))
-        self.assertEqual(script.load_artist_list(script.ARTISTS_FILE), ({"playlist": PLAYLIST}, ["Alpha", "Beta", "Gamma", "Delta"]))
+        self.assertEqual(script.load_artist_list(script.ARTISTS_FILE),
+                         ({"playlist": PLAYLIST}, ["Alpha", "Beta", "Gamma", "Delta"], {}))
 
     def test_list_without_a_playlist_name_stops_the_run(self):
         for case, text in {"no line": "Alpha\nBeta\n", "empty name": "Playlist:\nAlpha\n"}.items():
@@ -482,12 +511,12 @@ class LikedSongsCache(ScriptCase):
         self.assertIn("incremental", self.run_script())
         self.assertIn("full rescan", self.run_script("--full"))
 
-    def test_no_matching_likes_stops_without_emptying_the_playlist(self):
+    def test_no_matching_likes_leave_the_playlist_as_it_is(self):
         for song in self.songs:
             self.sp.unlike(song["id"])
-        with self.assertRaises(SystemExit) as stop:
-            self.run_script()
-        self.assertIn("No matching liked songs", str(stop.exception))
+        self.sp.calls.clear()
+        self.assertIn("the playlist was left as it is", self.run_script())
+        self.assertEqual(self.sp.writes, [])
         self.assertEqual(len(self.playlist()), 120)
 
 
@@ -760,6 +789,7 @@ class WireFormat(LocalServerCase):
         os.chdir(folder.name)
         Path("docs").mkdir()
         script.ARTISTS_FILE.write_text(ARTISTS, encoding="utf-8")
+        script.albums.ALBUMS_FILE.write_text(ALBUMS, encoding="utf-8")
         state = {"liked": {"version": script.CACHE_VERSION, "full_at": script.now_iso(), "newest": "2026-01-01T00:00:01Z",
                            "total": 1, "tracks": [script.slim(track("a1", "Opener", "A", "Alpha"))]}}
         script.save_json(script.STATE_FILE, state)
@@ -1257,6 +1287,10 @@ class RunScript(unittest.TestCase):
         # and refilled.
         state = self.folder / ".playlist_state.json"
         state.write_text('{"playlist": {"id": "p1", "name": "Included Mix"}}', encoding="utf-8")
+        belongs_to_the_old_list = {"docs/albums.txt": "Alpha\n  First Light | 2000\n", "album_sources.json": "{}\n",
+                                   "docs/progress.json": '{"done": {"alpha:first-light-2000": true}}\n'}
+        for name, text in belongs_to_the_old_list.items():
+            (self.folder / name).write_text(text, encoding="utf-8")
         done = self.run_script(typed="my-id\nmy-secret\n1\nRoad Trip\n")
         self.assertEqual(done.returncode, 0, done.stderr)
         (backup,) = self.folder.glob("list-backup-*")
@@ -1265,6 +1299,9 @@ class RunScript(unittest.TestCase):
         self.assertEqual(json.loads((backup / "artist_ids.json").read_text(encoding="utf-8")), {"Alpha": "A"})
         self.assertIn('"p1"', (backup / ".playlist_state.json").read_text(encoding="utf-8"))
         self.assertFalse(state.exists())
+        for name, text in belongs_to_the_old_list.items():       # no albums or ticks of the old list on the new page
+            self.assertEqual((backup / name).read_text(encoding="utf-8"), text)
+            self.assertFalse((self.folder / name).exists(), name)
 
     def test_first_run_can_start_an_own_list_and_stops_for_the_artists_to_be_added(self):
         done = self.run_script("--dry-run", typed="my-id\nmy-secret\n1\nRoad Trip\n")
@@ -1308,7 +1345,7 @@ class RunScript(unittest.TestCase):
             script.load_artist_list(self.list)
         self.assertIn("lists no artists yet", str(stop.exception))
         self.list.write_text(self.list.read_text(encoding="utf-8") + "Alpha\n", encoding="utf-8")
-        self.assertEqual(script.load_artist_list(self.list), ({"playlist": name}, ["Alpha"]))
+        self.assertEqual(script.load_artist_list(self.list), ({"playlist": name}, ["Alpha"], {}))
 
 
 

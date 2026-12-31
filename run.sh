@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build or refresh a Spotify playlist of your Liked Songs by the artists in docs/artists.txt.
+# Build or refresh a Spotify playlist of your Liked Songs by the artists in docs/artists.txt,
+# and keep the album checklist page (docs/index.html) supplied with their albums.
 #
 # First run: asks for your Spotify app Client ID and Secret once and saves them
 # to .env in this folder (readable only by you), asks whether to start your own
@@ -9,9 +10,12 @@
 # are moved to a list-backup-<date> folder.
 #
 # Usage:
-#   ./run.sh               build/refresh the playlist
-#   ./run.sh --dry-run     list matched songs without changing Spotify
+#   ./run.sh               build/refresh the playlist, add the albums of new artists
+#   ./run.sh --publish     the same, and send the lists to GitHub to update the page there
+#   ./run.sh --preview     open the album page on this computer
+#   ./run.sh --dry-run     list matched songs without changing anything
 #   ./run.sh --verify      compare the playlist with your likes
+#   ./run.sh --check-releases   also look for albums that came out since
 #   ./run.sh --full        ignore the local cache and start from Spotify
 #   ./run.sh --public      make a newly created playlist public
 #   ./run.sh --reset       re-enter your Spotify credentials (must come first)
@@ -51,9 +55,10 @@ if [[ ! -f "$ENV_FILE" ]]; then
   echo
 fi
 
-# Files that belong to one artist list: the list, the artist IDs learned for it, and
-# what this computer remembers about its playlist.
-LIST_FILES=("$ARTISTS_FILE" artist_ids.json .playlist_state.json)
+# Files that belong to one artist list: the list, its albums and the ticks saved for
+# them, the artist IDs learned for it, and what this computer remembers about its playlist.
+LIST_FILES=("$ARTISTS_FILE" docs/albums.txt docs/progress.json artist_ids.json album_sources.json
+            .playlist_state.json)
 
 # Start an artist list of your own: a named, empty list. Nothing of the list that was
 # there before is deleted or carried over. Its files move to a backup folder, so the

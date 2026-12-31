@@ -27,10 +27,14 @@ How it works:
      then reads it back to verify.
   7. Follows the playlist name in docs/artists.txt: when the name changes, the
      playlist this computer remembers is renamed on Spotify.
+  8. Keeps the album page (docs/index.html) supplied: an artist in the list
+     without a block in docs/albums.txt gets one, drafted from MusicBrainz.
+     See albums.py. The page reads both text files each time it opens.
 
 A no-change refresh costs about 3 API requests. A Spotify or network failure
 ends the run with one line and exit code 1; the next successful run puts
-right whatever a failed run left behind.
+right whatever a failed run left behind. A busy MusicBrainz never fails a
+run: the playlist is done by then, and the next run looks the albums up.
 
 Flags:
   --dry-run   show what would be written; change nothing on Spotify
@@ -39,6 +43,10 @@ Flags:
               playlist up in your library again (finds it after a rename in
               the Spotify app, replaces it after a delete)
   --public    make a newly created playlist public
+  --check-releases   also look on MusicBrainz for albums that came out since
+  --publish   a normal run that also sends the lists to GitHub, which is
+              what updates the page there
+  --preview   only open the album page on this computer
 
 Environment (handled by run.sh): SPOTIPY_CLIENT_ID, SPOTIPY_CLIENT_SECRET,
 SPOTIPY_REDIRECT_URI=http://127.0.0.1:8888/callback.
@@ -48,11 +56,13 @@ Requires: pip install -r requirements.txt.  Tests: python -m unittest discover -
 import argparse
 import difflib
 import errno
-import json
+import functools
+import http.server
 import os
 import re
+import subprocess
 import sys
-import unicodedata
+import webbrowser
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -63,6 +73,9 @@ from requests.adapters import HTTPAdapter
 from spotipy.oauth2 import SpotifyOAuth, SpotifyOauthError
 from urllib3.util.retry import Retry
 
+import albums
+from common import load_json, norm, save_json
+
 SCOPES = "user-library-read playlist-read-private playlist-modify-private playlist-modify-public"
 ARTISTS_FILE = Path("docs/artists.txt")
 ID_FILE = Path("artist_ids.json")
@@ -71,7 +84,16 @@ FULL_RESCAN_DAYS = 7
 CACHE_VERSION = 2        # raise when the cached fields change, to force one full rescan
 DEFAULT_DESCRIPTION = "Liked songs by the artists in my list, in album order."
 # A line of the artist list that sets something instead of naming an artist.
-SETTING = re.compile(r"(playlist|description)\s*:\s*(.*)", re.I)
+PROGRESS_FILE = Path("docs/progress.json")
+PAGE_FOLDER = Path("docs")
+# What --publish sends to GitHub: the files the page reads, and what a second computer
+# needs to carry on with the same artists.
+PUBLISHED_FILES = (ARTISTS_FILE, albums.ALBUMS_FILE, PROGRESS_FILE, ID_FILE, albums.SOURCES_FILE)
+PREVIEW_PORT = 8765
+SETTING = re.compile(r"(playlist|description|page title|page note)\s*:\s*(.*)", re.I)
+LINK = re.compile(r"\s+(https?://\S+)$")
+MUSICBRAINZ_ARTIST = re.compile(
+    r"https?://(?:www\.)?musicbrainz\.org/artist/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:[/?#]\S*)?", re.I)
 
 # A trailing " - Remastered 2015", " (Deluxe Edition)" or " [Bonus Track]" marks a
 # re-release of the same recording, so the tag is dropped before titles are compared.
@@ -93,16 +115,6 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def norm(name: str) -> str:
-    """Lowercase, strip accents and punctuation so 'Mgła' == 'Mgla'. A name made only
-    of symbols, such as '!!!', is kept as written, so that it still differs from '?'."""
-    s = unicodedata.normalize("NFKD", name)
-    s = "".join(c for c in s if not unicodedata.combining(c))
-    s = s.replace("ł", "l").replace("Ł", "l").replace("ø", "o").replace("æ", "ae")
-    s = s.lower().replace("&", "and")
-    return "".join(c for c in s if c.isalnum()) or s.strip()
-
-
 def base_title(title: str) -> str:
     """Song title with edition/remaster tags removed, normalized for comparison."""
     t = title
@@ -121,34 +133,13 @@ def base_title(title: str) -> str:
     return norm(t)
 
 
-def load_json(path: Path, default, strict=False):
-    """Read a JSON file; a missing file gives the default. So does a file that can't be
-    parsed, unless strict: a file edited by hand must stop the run, not be replaced."""
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return default
-    except ValueError as e:
-        if strict:
-            sys.exit(f"{path} is not valid JSON ({e}). Fix the file, or delete it to start over. "
-                     f"Nothing was changed.")
-        return default
-
-
-def save_json(path: Path, data, sort=False):
-    """Write through a temporary file, so an interrupted run never leaves half a file."""
-    if sort:
-        data = dict(sorted(data.items()))
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
-
-
 def load_artist_list(path: Path):
-    """Read the artist list. Returns (settings, artist names in order). One artist per
-    line; a line starting with # is a heading and, like a blank line, is skipped here.
-    'Playlist: name' names the playlist and 'Description: text' describes it. An artist
-    listed twice counts once, at the first position."""
+    """Read the artist list. Returns (settings, artist names in order, links). One artist
+    per line; a line starting with # is a heading and, like a blank line, is skipped here.
+    'Playlist: name' names the playlist and 'Description: text' describes it; 'Page title:'
+    and 'Page note:' are for the album page. An artist listed twice counts once, at the
+    first position. A MusicBrainz artist link after a name says which of several artists
+    with that name is meant: links maps the name to that artist's MusicBrainz ID."""
     try:
         text = path.read_text(encoding="utf-8-sig")      # -sig: Windows Notepad starts a file with a mark
     except FileNotFoundError:
@@ -156,7 +147,7 @@ def load_artist_list(path: Path):
                  f"./run.sh creates it.")
     except UnicodeDecodeError:
         sys.exit(f"{path} can't be read as text. Save it as UTF-8 and run again. Nothing was changed.")
-    settings, artists, seen = {}, [], set()
+    settings, artists, links, seen = {}, [], {}, set()
     for number, line in enumerate(text.splitlines(), 1):
         line = line.strip()
         if not line or line.startswith("#"):
@@ -168,14 +159,24 @@ def load_artist_list(path: Path):
                 sys.exit(f"{path}, line {number}: '{setting.group(1)}:' is there twice. Keep one of them. "
                          f"Nothing was changed.")
             settings[key] = setting.group(2)
-        elif norm(line) not in seen:
+            continue
+        link = LINK.search(line)
+        if link:
+            line = line[:link.start()]
+            artist = MUSICBRAINZ_ARTIST.fullmatch(link.group(1))
+            if not artist:
+                sys.exit(f"{path}, line {number}: the link after '{line}' is not a MusicBrainz artist link. "
+                         f"One looks like {albums.ARTIST_PAGE} followed by the artist's ID. Nothing was changed.")
+        if norm(line) not in seen:
             seen.add(norm(line))
             artists.append(line)
+            if link:
+                links[line] = artist.group(1).lower()
     if not settings.get("playlist"):
         sys.exit(f"{path} must name your playlist on a line of its own, for example:  Playlist: My Favorites")
     if not artists:
         sys.exit(f"{path} lists no artists yet. Add one artist per line, then run again.")
-    return settings, artists
+    return settings, artists, links
 
 
 # ---------- liked songs (cached) ----------
@@ -531,20 +532,11 @@ def make_client():
     return spotipy.Spotify(auth_manager=auth, requests_session=retry_session())
 
 
-def run(argv=None):
-    ap = argparse.ArgumentParser(description="Build or refresh a Spotify playlist of your Liked Songs "
-                                             f"by the artists listed in {ARTISTS_FILE}.")
-    ap.add_argument("--public", action="store_true", help="make a newly created playlist public")
-    ap.add_argument("--dry-run", action="store_true", help="show what would be written; change nothing")
-    ap.add_argument("--verify", action="store_true", help="only check the existing playlist; change nothing")
-    ap.add_argument("--full", action="store_true",
-                    help="ignore the local cache: rescan your Liked Songs and look the playlist up again")
-    args = ap.parse_args(argv)
+def refresh_playlist(args, settings, listed):
+    """Bring the playlist in line with the list and the Liked Songs. Returns the liked
+    songs and the Spotify artist IDs of the listed artists, which the album lookup uses."""
     read_only = args.dry_run or args.verify
-
-    settings, listed = load_artist_list(ARTISTS_FILE)
     name = settings["playlist"]
-    print(f"Artists: {len(listed)} from {ARTISTS_FILE}.")
     state = load_state()
     sp = make_client()
     user_id = sp.current_user()["id"]
@@ -584,7 +576,7 @@ def run(argv=None):
             print(f"  duplicate: '{drop['title']}' ({drop['album']}) -> keeping '{keep['title']}' ({keep['album']})")
         for r in rows:
             print(f"  {r['artist']} - {r['title']} ({r['album']}, {r['date'][:4]})")
-        return
+        return tracks, ids
 
     # Locate the playlist: remembered ID first (1 request), search the library only if
     # needed. --full always searches the library, which is how a playlist deleted in
@@ -609,7 +601,11 @@ def run(argv=None):
         sys.exit(0 if verify(playlist_uris(sp, pid), uris, rows) else 1)
 
     if not uris:
-        sys.exit(f"No matching liked songs found. Check {ARTISTS_FILE} and {ID_FILE}.")
+        # The usual case is a list of artists still to be explored: no playlist yet, and
+        # the albums are still wanted. A playlist that exists is not emptied.
+        print(f"None of your Liked Songs are by the artists in {ARTISTS_FILE} yet, so the playlist was left "
+              f"as it is. Like songs on Spotify as you listen, then run again.")
+        return tracks, ids
 
     if renaming:
         library = dict(own_playlists(sp, user_id))
@@ -639,14 +635,14 @@ def run(argv=None):
     elif snapshot == pl.get("snapshot_id") and uris == pl.get("uris"):
         # Nobody edited the playlist since our last write, and the songs are the same.
         print(f"Playlist '{name}' is already up to date ({len(uris)} tracks). Nothing to change.")
-        return
+        return tracks, ids
     elif pl.get("snapshot_id") is None and playlist_uris(sp, pid) == uris:
         # No snapshot to go by (first run with the cache, or a rename): confirm once by
         # reading the playlist.
         state["playlist"] = {"id": pid, "name": name, "snapshot_id": snapshot, "uris": uris}
         save_json(STATE_FILE, state)
         print(f"Playlist '{name}' is already up to date ({len(uris)} tracks). Nothing to change.")
-        return
+        return tracks, ids
 
     # Record which playlist is being written before writing it, without a snapshot: if
     # this run fails part-way, the next one goes to the same playlist and finishes it.
@@ -660,6 +656,156 @@ def run(argv=None):
     state["playlist"] = {"id": pid, "name": name,
                          "snapshot_id": new_snapshot or snapshot_of(sp, pid), "uris": uris}
     save_json(STATE_FILE, state)
+    return tracks, ids
+
+
+def liked_albums(listed, ids, tracks):
+    """{listed artist: the titles of the albums your liked songs by that artist are on}."""
+    artist_of = {aid: name for name in listed for aid in ids.get(name, [])}
+    titles = defaultdict(set)
+    for t in tracks:
+        for a in t["artists"]:
+            if a.get("id") in artist_of and t["album"].get("name"):
+                titles[artist_of[a["id"]]].add(t["album"]["name"])
+    return titles
+
+
+# ---------- the page: publish and preview ----------
+
+def git(*args):
+    try:
+        return subprocess.run(["git", *args], capture_output=True, text=True)
+    except FileNotFoundError:
+        sys.exit("--publish needs git, which this computer does not have.")
+
+
+def reason(done):
+    """The line of git's answer that says what went wrong."""
+    said = [line.strip() for line in (done.stderr + done.stdout).splitlines() if line.strip()]
+    told = [line for line in said if line.lower().startswith(("fatal:", "error:", "remote:", "conflict"))]
+    return (told or said or ["git gave no reason"])[0]
+
+
+def commit_lists():
+    """Commit the published files if any of them changed, and nothing else. A file that
+    was deleted on this computer is deleted in the commit too."""
+    files = [str(path) for path in PUBLISHED_FILES]
+    present = [name for name in files if Path(name).exists()]
+    gone = [name for name in files if name not in present]
+    if present:
+        git("add", "--", *present)
+    if gone:
+        git("rm", "--cached", "--quiet", "--ignore-unmatch", "--", *gone)
+    changed = git("diff", "--cached", "--name-only", "--", *files).stdout.split()
+    if not changed:
+        return
+    done = git("commit", "-m", "Update the artist and album lists", "--", *changed)
+    if done.returncode:
+        sys.exit(f"git could not save the lists ({reason(done)}). Nothing was published.")
+
+
+def fetch_published():
+    """Before a published run: keep this computer's edits to the lists in a commit, then
+    bring in what GitHub has, so that two computers publishing in turn hold the same lists."""
+    if git("rev-parse", "--is-inside-work-tree").returncode:
+        sys.exit("--publish sends the lists to your copy of this project on GitHub, and this folder is not "
+                 "a Git copy of one. See \"Get your own copy\" in README.md.")
+    if git("rev-parse", "--abbrev-ref", "@{upstream}").returncode:
+        sys.exit("--publish sends the lists to the branch on GitHub that this folder follows, and it "
+                 "follows none. See \"Get your own copy\" in README.md.")
+    commit_lists()
+    done = git("pull", "--rebase", "--autostash")
+    if done.returncode:
+        git("rebase", "--abort")
+        if "conflict" in (done.stdout + done.stderr).lower():
+            sys.exit("The lists were changed on this computer and on GitHub in the same place, so they "
+                     "can't be combined for you. Run \"git pull --rebase\", settle the lines git marks, "
+                     "then publish again. Nothing was changed on Spotify or on GitHub.")
+        sys.exit(f"Could not get the latest lists from GitHub ({reason(done)}). "
+                 f"Nothing was changed on Spotify or on GitHub.")
+
+
+def publish():
+    """After the run: send the lists to GitHub, which is what updates the page there."""
+    commit_lists()
+    ahead = git("rev-list", "--count", "@{upstream}..HEAD")
+    if ahead.returncode == 0 and ahead.stdout.strip() == "0":
+        print("Nothing new to publish: GitHub already has these lists.")
+        return
+    done = git("push")
+    if done.returncode:
+        sys.exit(f"The lists are saved on this computer but could not be sent to GitHub ({reason(done)}). "
+                 f"Run ./run.sh --publish again once that is settled.")
+    print("Published. The page on GitHub shows the change in about a minute.")
+
+
+class QuietPages(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def page_server():
+    """A server for the page's folder that only this computer can reach."""
+    handler = functools.partial(QuietPages, directory=str(PAGE_FOLDER))
+    try:
+        return http.server.ThreadingHTTPServer(("127.0.0.1", PREVIEW_PORT), handler)
+    except OSError:                                  # the usual port is taken: any free one
+        return http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+
+
+def preview():
+    """Serve the album page from this computer and open it in the browser. A page opened
+    straight from a file is not allowed to read the text files that sit beside it."""
+    if not (PAGE_FOLDER / "index.html").exists():
+        sys.exit(f"{PAGE_FOLDER / 'index.html'} not found, so there is no page to open.")
+    server = page_server()
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    print(f"The album page is open at {url} for as long as this runs. It shows the lists as they are "
+          f"on this computer. Press Ctrl-C to stop.")
+    webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print()
+    finally:
+        server.server_close()
+
+
+def run(argv=None):
+    ap = argparse.ArgumentParser(description="Build or refresh a Spotify playlist of your Liked Songs "
+                                             f"by the artists listed in {ARTISTS_FILE}.")
+    ap.add_argument("--public", action="store_true", help="make a newly created playlist public")
+    ap.add_argument("--dry-run", action="store_true", help="show what would be written; change nothing")
+    ap.add_argument("--verify", action="store_true", help="only check the existing playlist; change nothing")
+    ap.add_argument("--full", action="store_true",
+                    help="ignore the local cache: rescan your Liked Songs and look the playlist up again")
+    ap.add_argument("--check-releases", action="store_true",
+                    help="also look on MusicBrainz for albums that came out since the last look")
+    ap.add_argument("--publish", action="store_true",
+                    help="also send the lists to GitHub, which updates the album page there")
+    ap.add_argument("--preview", action="store_true", help="only open the album page on this computer")
+    args = ap.parse_args(argv)
+    if args.preview:
+        return preview()
+    if (args.dry_run or args.verify) and (args.publish or args.check_releases):
+        ap.error("--dry-run and --verify change nothing, so they can't be combined with --publish "
+                 "or --check-releases.")
+    if args.publish:
+        fetch_published()
+
+    settings, listed, links = load_artist_list(ARTISTS_FILE)
+    print(f"Artists: {len(listed)} from {ARTISTS_FILE}.")
+    tracks, ids = refresh_playlist(args, settings, listed)
+    if args.dry_run:
+        waiting = albums.without_block(listed)
+        if waiting:
+            print(f"Albums would be looked up on MusicBrainz for {len(waiting)} of your artists: "
+                  f"{', '.join(waiting)}.")
+        return
+    albums.update(listed, links, ids, liked_albums(listed, ids, tracks), ARTISTS_FILE,
+                  check=args.check_releases)
+    if args.publish:
+        publish()
 
 
 def main():

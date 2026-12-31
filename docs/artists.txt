@@ -1,5 +1,7 @@
 Playlist: Heavy Rotation Favorites
 Description: Liked songs from my metal discography deep dive, in queue order.
+Page title: Heavy Rotation Queue
+Page note: Every band audited against Wikipedia, Metal Archives and band pages in November 2026, and checked for new releases on December 7, 2026. EPs of new material are included as optional; live releases, demos, compilations, covers EPs and singles are left out. Live albums and holiday records are noted where they appear.
 
 # Finished before this list
 Whitechapel
