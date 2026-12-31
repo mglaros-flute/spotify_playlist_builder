@@ -1336,6 +1336,11 @@ class RunScript(unittest.TestCase):
         self.assertEqual(self.calls(), [self.started("--dry-run")])
         self.assertEqual(self.list.read_text(encoding="utf-8"), own)
 
+    def test_own_list_starts_with_its_name_and_nothing_the_page_would_show(self):
+        self.run_script(typed="my-id\nmy-secret\n1\nRoad Trip\n")
+        lines = self.list.read_text(encoding="utf-8").splitlines()
+        self.assertEqual([line for line in lines if line.strip()], ["Playlist: Road Trip"])   # a # line is a heading there
+
     def test_answers_that_choose_nothing_are_asked_again(self):
         done = self.run_script(typed="my-id\nmy-secret\nyes\n\n1\n\n   \nRoad Trip\n")
         self.assertEqual(done.returncode, 0, done.stderr)

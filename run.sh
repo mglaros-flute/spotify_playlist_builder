@@ -89,11 +89,9 @@ new_list() {
     echo "The list that was here is kept in $backup/."
   fi
   mkdir -p "$(dirname "$ARTISTS_FILE")"
-  {
-    printf 'Playlist: %s\n\n' "$name"
-    printf '# Add your artists below, one per line, in the order you want them in the playlist.\n'
-    printf '# A line that starts with # is a heading or a note, not an artist.\n'
-  } > "$ARTISTS_FILE"
+  # The name and nothing else. Instructions do not go in the file: the album page shows
+  # every line that starts with # as a heading.
+  printf 'Playlist: %s\n\n' "$name" > "$ARTISTS_FILE"
   printf '{}\n' > artist_ids.json
   echo "Created $ARTISTS_FILE for the playlist \"$name\"."
   fresh_list=1
@@ -158,7 +156,7 @@ if [[ requirements.txt -nt .venv/.installed ]]; then
 fi
 
 if [[ -n "$fresh_list" ]]; then
-  echo "Setup is done. Add your artists to $ARTISTS_FILE, one per line, then run: ./run.sh --dry-run"
+  echo "Setup is done. Add your artists to $ARTISTS_FILE, one per line, in the order you want them in the playlist, then run: ./run.sh --dry-run"
   exit 0
 fi
 
